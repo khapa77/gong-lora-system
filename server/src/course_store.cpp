@@ -5,6 +5,7 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <nvs.h>
+#include <atomic>
 #ifdef ARDUINO
 #include <sys/stat.h>
 #include <dirent.h>
@@ -14,8 +15,6 @@
 #if defined(ARDUINO)
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#else
-#include <atomic>
 #endif
 
 #include <cerrno>
@@ -353,6 +352,8 @@ std::string escapeText(const std::string& text) {
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
             default:
                 if (c < 0x20) {
                     char buffer[8];
@@ -766,6 +767,7 @@ Path probe(const std::string& path) {
     return S_ISDIR(st.st_mode) ? Path::Directory : Path::File;
 #else
     if (host::fs().statError && (host::fs().statErrorPath.empty() || host::fs().statErrorPath == path)) return Path::Error;
+    if (host::fs().dirs.count(path)) return Path::Directory;
     if (host::files().count(path)) return Path::File;
     auto it = host::files().lower_bound(path + "/");
     return it != host::files().end() && it->first.find(path + "/") == 0 ? Path::Directory : Path::Missing;
@@ -935,6 +937,7 @@ bool parseMetaJson(const std::string& json, CourseMeta& out, std::string& error)
     out.generation = generation;
     out.course_length = static_cast<std::uint8_t>(length);
     out.name = doc["name"].as<const char*>();
+    out.arrayDays = doc["array_days"] | false;
     out.layout = kLayoutExpanded;
     if (doc.containsKey("layout")) {
         if (!doc["layout"].is<const char*>() ||
@@ -957,6 +960,7 @@ std::string makeMetaJson(const CourseMeta& meta, std::string& error) {
     doc["course_length"] = meta.course_length;
     doc["name"] = meta.name;
     if (meta.layout == kLayoutTemplates) doc["layout"] = "tpl1";
+    else if (meta.arrayDays) doc["array_days"] = true;
     if (doc.overflowed()) {
         error = "meta JSON too large";
         return std::string();
@@ -1181,69 +1185,136 @@ bool CourseStore::hasCalendar() {
     return !readCalendarIfPresent(state, present, error) || present;
 }
 
-std::uint32_t CourseStore::loadBootstrapGeneration() {
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, true)) return 0;
-    const std::uint32_t generation = prefs.getUInt(kBootstrapKey, 0);
-    prefs.end();
-    return generation;
+namespace {
+// After an ambiguous commit the in-process view need not match flash. Never
+// reclaim or publish against that view. A cold start resolves the ambiguity.
+#ifdef ARDUINO
+std::atomic<bool> uncertain(false);
+#else
+bool& uncertain = host::nvs().uncertain;
+#endif
+bool readId(const char* key, uint32_t& id, std::string& error) {
+    id = 0;
+    nvs_handle_t h;
+    esp_err_t rc = nvs_open(kNamespace, NVS_READONLY, &h);
+    if (rc == ESP_OK) {
+        rc = nvs_get_u32(h, key, &id);
+        nvs_close(h);
+    }
+    if (rc == ESP_OK || rc == ESP_ERR_NVS_NOT_FOUND) return true;
+    error = "Ошибка чтения NVS";
+    return false;
 }
 
-bool CourseStore::saveBootstrapGeneration(std::uint32_t generation,
-                                          std::string& error) {
-    error.clear();
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, false)) {
-        error = "cannot open NVS";
+bool writeId(const char* key, uint32_t id, std::string& error) {
+    nvs_handle_t h;
+    if (uncertain || nvs_open(kNamespace, NVS_READWRITE, &h) != ESP_OK) {
+        error = "Запись NVS недоступна";
         return false;
     }
-    bool ok = true;
-    if (generation == 0) {
-        // remove() reports false for an absent key; clearing nothing is fine.
-        if (prefs.isKey(kBootstrapKey)) ok = prefs.remove(kBootstrapKey);
-    } else {
-        ok = prefs.putUInt(kBootstrapKey, generation) == sizeof(generation);
+    esp_err_t rc = id ? nvs_set_u32(h,key,id) : nvs_erase_key(h,key);
+    if (!id && rc == ESP_ERR_NVS_NOT_FOUND) rc = ESP_OK;
+    if (rc == ESP_OK) {
+        rc = nvs_commit(h);
+        if (rc != ESP_OK) uncertain = true;
+    } else if (rc != ESP_ERR_NVS_NOT_ENOUGH_SPACE) {
+        // In particular ESP_ERR_NVS_REMOVE_FAILED may expose the new value
+        // only after NVS re-initialization. Never trust a reread for GC.
+        uncertain = true;
     }
-    prefs.end();
-    if (!ok) {
-        error = "bootstrap pointer write failed";
-        return false;
-    }
+    nvs_close(h);
+    uint32_t actual;
+    if (rc == ESP_OK && readId(key,actual,error) && actual == id) return true;
+    if (rc == ESP_OK) uncertain = true;
+    error = "Не подтверждена запись NVS";
+    return false;
+}
+} // namespace
+
+// Structural revisions use the directory id. In-place draft writes reserve
+// a new sequence number *before* touching files, also invalidating stale tabs
+// if a write fails or is interrupted. Reads never consume a sequence number.
+bool CourseStore::advanceRevision(uint32_t generation, std::string& error) {
+    uint32_t last;
+    if (!readId("crs_seq",last,error)) return false;
+    if (generation > last) last = generation;
+    if (last == UINT32_MAX) { error = "Исчерпаны номера ревизий"; return false; }
+    return writeId("crs_seq",last+1,error);
+}
+
+bool CourseStore::matchesRevision(const std::string& supplied, bool allowFirstEdit) {
+    std::string actual, error;
+    return !supplied.empty() && draftRevision(actual,error,allowFirstEdit) && supplied == actual;
+}
+
+bool CourseStore::draftRevision(std::string& revision, std::string& error, bool allowFirstEdit) {
+    revision.clear();
+    CalendarState cal;
+    bool present;
+    if (uncertain || !calendarStatus(cal,present,error)) return false;
+    uint32_t id = cal.draft_generation, seq;
+    if (!present && !bootstrapStatus(id,error)) return false;
+    const bool first = !id || id == cal.active_generation;
+    if ((first && !allowFirstEdit) || !readId("crs_seq",seq,error)) return false;
+    revision = (first ? "a" + std::to_string(cal.active_generation) : std::to_string(id)) +
+               "." + std::to_string(seq);
     return true;
 }
 
-bool CourseStore::loadCalendar(CalendarState& out, std::string& error) {
+bool CourseStore::bootstrapStatus(uint32_t& id, std::string& error) {
     error.clear();
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, true)) {
-        error = "cannot open NVS";
-        return false;
-    }
-    if (!prefs.isKey(kCalendarKey)) {
-        prefs.end();
-        error = "calendar not found";
-        return false;
-    }
-    const String raw = prefs.getString(kCalendarKey, "");
-    prefs.end();
-    return readCalendarBlob(toStd(raw), out, error);
+    return readId(kBootstrapKey,id,error);
+}
+
+uint32_t CourseStore::loadBootstrapGeneration() {
+    uint32_t id;
+    std::string error;
+    return bootstrapStatus(id,error) ? id : 0;
+}
+
+bool CourseStore::saveBootstrapGeneration(uint32_t id, std::string& error) {
+    error.clear();
+    return writeId(kBootstrapKey,id,error);
+}
+
+bool CourseStore::loadCalendar(CalendarState& out, std::string& error) {
+    bool present;
+    if (!readCalendarIfPresent(out,present,error)) return false;
+    if (!present) error = "calendar not found";
+    return present;
 }
 
 bool CourseStore::saveCalendar(const CalendarState& state, std::string& error) {
     error.clear();
-    const std::string blob = makeCalendarBlob(state);
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, false)) {
-        error = "cannot open NVS";
+    const auto blob = makeCalendarBlob(state);
+    nvs_handle_t h;
+    if (uncertain || nvs_open(kNamespace,NVS_READWRITE,&h) != ESP_OK) {
+        error = "Запись календаря недоступна";
         return false;
     }
-    const size_t written = prefs.putString(kCalendarKey, toArduino(blob));
-    prefs.end();
-    if (written != blob.size()) {
-        error = "calendar NVS write failed";
-        return false;
+    esp_err_t rc = nvs_set_str(h,kCalendarKey,blob.c_str());
+    if (rc == ESP_OK) {
+        rc = nvs_commit(h);
+        if (rc != ESP_OK) uncertain = true;
+    } else if (rc != ESP_ERR_NVS_NOT_ENOUGH_SPACE) {
+        // In particular ESP_ERR_NVS_REMOVE_FAILED may expose the new value
+        // only after NVS re-initialization. Never trust a reread for GC.
+        uncertain = true;
     }
-    return true;
+    nvs_close(h);
+    CalendarState actual;
+    if (rc == ESP_OK) {
+        // A successful commit with failed verification is not a rollback.
+        // Keep writes/GC fenced even if constructing the readback throws.
+        struct Verify {
+            bool confirmed = false;
+            ~Verify() { if (!confirmed) uncertain = true; }
+        } verification;
+        verification.confirmed = loadCalendar(actual,error) && makeCalendarBlob(actual) == blob;
+        if (verification.confirmed) return true;
+    }
+    error = "Не подтверждена запись календаря";
+    return false;
 }
 
 bool CourseStore::loadMeta(std::uint32_t generation, CourseMeta& out,
@@ -1312,10 +1383,13 @@ bool CourseStore::loadDay(std::uint32_t generation, std::uint8_t day,
     return true;
 }
 
+bool CourseStore::writesBlocked() const { return uncertain; }
+
 bool CourseStore::saveDayAtomic(std::uint32_t generation, std::uint8_t day,
                                 const course::Day& dayData,
                                 std::string& error) {
     error.clear();
+    if (writesBlocked()) { error = "Требуется перезапуск после ошибки NVS"; return false; }
     if (generation == 0 || day >= course::kMaxDays) {
         error = "day index out of range";
         return false;
@@ -1338,21 +1412,23 @@ bool CourseStore::saveDayAtomic(std::uint32_t generation, std::uint8_t day,
 
 bool CourseStore::publishGeneration(const CalendarState& prior, CalendarState& next,
                                     std::string& error) {
-    std::string ignored;
-    next.backup_generation = prior.backup_generation;
-    if (prior.active_generation && prior.active_generation != next.active_generation &&
-        validateGeneration(prior.active_generation, prior.course_length, ignored)) {
-        next.backup_generation = prior.active_generation;
-    }
-    if (next.backup_generation == next.active_generation) next.backup_generation = 0;
-    if (!saveCalendar(next,error)) {
-        // Re-read all live pointers. A commit may have reached flash despite
-        // an error return; collect never deletes a referenced candidate.
-        collect(ignored);
+    CalendarState current;
+    bool present;
+    if (!calendarStatus(current,present,error)) return false;
+    if (current.active_generation != prior.active_generation ||
+        current.draft_generation != prior.draft_generation) {
+        error = "Календарь изменился";
         return false;
     }
-    // GC is best effort after commit. Never roll back a published candidate.
-    collect(ignored);
+    next.backup_generation = 0;
+    if (!saveCalendar(next,error)) return false;
+    // The new slot was validated before commit. GC failure is not a rollback.
+    try {
+        std::string ignored;
+        sweep(ignored,next.active_generation);
+    } catch (const std::bad_alloc&) {
+        // A subsequent boot/import retries from actual live references.
+    }
     return true;
 }
 
@@ -1481,7 +1557,7 @@ bool CourseStore::applyDraft(std::uint32_t draftGeneration,
     }
     CourseMeta meta;
     if (!loadMeta(draftGeneration, meta, error)) return false;
-    if (!validateGeneration(draftGeneration, meta.course_length, error)) {
+    if (!validateGeneration(draftGeneration, meta.course_length, error, true)) {
         return false;
     }
 
@@ -1489,6 +1565,13 @@ bool CourseStore::applyDraft(std::uint32_t draftGeneration,
     bool hasOld = false;
     if (!readCalendarIfPresent(oldState, hasOld, error)) return false;
 
+    uint32_t bootstrap = 0;
+    if (!hasOld && !bootstrapStatus(bootstrap,error)) return false;
+    if ((hasOld ? oldState.draft_generation : bootstrap) != draftGeneration ||
+        oldState.active_generation == draftGeneration) {
+        error = "Черновик изменён";
+        return false;
+    }
     CalendarState next;
     next.active_generation = draftGeneration;
     next.draft_generation = draftGeneration;
@@ -1505,7 +1588,7 @@ bool CourseStore::applyDraft(std::uint32_t draftGeneration,
 
 bool CourseStore::cloneGeneration(std::uint32_t from,
                                   std::uint32_t& outGeneration,
-                                  std::string& error) {
+                                  std::string& error, DayEdit edit, std::uint8_t index) {
     error.clear();
     if (from == 0) {
         error = "invalid generation";
@@ -1518,80 +1601,52 @@ bool CourseStore::cloneGeneration(std::uint32_t from,
         return false;
     }
 
-    std::uint32_t generation = 0;
+    const bool inserting = edit == DayEdit::InsertEmpty || edit == DayEdit::InsertCopy;
+    const bool removing = edit == DayEdit::Remove;
+    if ((edit == DayEdit::InsertCopy && index >= meta.course_length) ||
+        (inserting && (index > meta.course_length || meta.course_length == course::kMaxDays)) ||
+        (removing && (index >= meta.course_length || meta.course_length == 1))) {
+        error = "Недопустимое изменение длины курса";
+        return false;
+    }
+    const uint8_t length = meta.course_length + inserting - removing;
+    uint32_t generation = 0;
     if (!createGeneration(generation,error)) return false;
-
-    std::string scratch;
+    std::string ignored;
     if (meta.layout == kLayoutTemplates) {
-        // Copy a template generation verbatim: the two files keep the same
-        // layout (references stay references), which is both cheaper and
-        // exactly equivalent. Resolving here would materialise every day and
-        // then contradict the tpl1 marker.
-        if (templatesFilePresent(from)) {
-            std::string tplJson;
-            if (!readFileWithCrc(templateBase(from) + ".json", tplJson, error) ||
-                !writeAtomic(templateBase(generation), tplJson, error)) {
-                deleteGeneration(generation, scratch);
+        std::string templates;
+        if (!readFileWithCrc(templateBase(from) + ".json",templates,error) ||
+            !writeAtomic(templateBase(generation),templates,error)) {
+            deleteGeneration(generation,ignored);
+            return false;
+        }
+    }
+    // Remap descriptors, not resolved days. Repeated templates stay shared.
+    for (uint8_t target = 0; target < length; ++target) {
+        course::Day data;
+        data.hasOwnEvents = true;
+        bool reference = false;
+        const bool empty = edit == DayEdit::InsertEmpty && target == index;
+        if (!empty) {
+            uint8_t source = target;
+            if (removing && target >= index) ++source;
+            if (inserting && target > index) --source;
+            if (!loadDayDescriptor(from,source,reference,data.templateName,data.events,error)) {
+                deleteGeneration(generation,ignored);
                 return false;
             }
         }
-        for (std::uint8_t day = 0; day < meta.course_length; ++day) {
-            std::string dayJson;
-            if (!readFileWithCrc(dayBase(from, day) + ".json", dayJson, error)) {
-                deleteGeneration(generation, scratch);
-                return false;
-            }
-            course::Course one;
-            if (!course::fromJsonUnresolved(dayJson, one, error) ||
-                one.days.size() != 1) {
-                deleteGeneration(generation, scratch);
-                return false;
-            }
-            std::string copy;
-            if (one.days[0].hasOwnEvents) {
-                one.generation = generation;
-                copy = course::toJsonV2(one, true, error);
-            } else {
-                // A reference stays a reference; only the generation id is
-                // rewritten, so the clone does not materialise the course.
-                copy = "{\"format\":\"gong-course\",\"version\":2,\"name\":\"day\","
-                       "\"generation\":" +
-                       std::to_string(generation) +
-                       ",\"course_length\":1,\"days\":[{\"template\":\"" +
-                       escapeText(one.days[0].templateName) + "\"}]}";
-            }
-            if (copy.empty() || !writeAtomic(dayBase(generation, day), copy, error)) {
-                deleteGeneration(generation, scratch);
-                return false;
-            }
-        }
-    } else {
-        for (std::uint8_t day = 0; day < meta.course_length; ++day) {
-            course::Day data;
-            if (!loadDay(from, day, data, error)) {
-                deleteGeneration(generation, scratch);
-                return false;
-            }
-            if (!saveDayAtomic(generation, day, data, error)) {
-                deleteGeneration(generation, scratch);
-                return false;
-            }
+        const bool written = reference ? putDayReference(generation,target,data.templateName,error)
+                                       : saveDayAtomic(generation,target,data,error);
+        if (!written) {
+            deleteGeneration(generation,ignored);
+            return false;
         }
     }
-
-    CourseMeta newMeta = meta;
-    newMeta.generation = generation;
-    const std::string metaJson = makeMetaJson(newMeta, error);
-    if (metaJson.empty()) {
-        deleteGeneration(generation, scratch);
-        return false;
-    }
-    if (!writeAtomic(metaBase(generation), metaJson, error)) {
-        deleteGeneration(generation, scratch);
-        return false;
-    }
-    if (!validateGeneration(generation, meta.course_length, error)) {
-        deleteGeneration(generation, scratch);
+    meta.generation = generation;
+    meta.course_length = length;
+    if (!saveMeta(meta,error) || !validateGeneration(generation,length,error)) {
+        deleteGeneration(generation,ignored);
         return false;
     }
     error.clear();
@@ -1602,37 +1657,45 @@ bool CourseStore::cloneGeneration(std::uint32_t from,
 bool CourseStore::createGeneration(std::uint32_t& outGeneration,
                                    std::string& error) {
     error.clear();
-    std::uint32_t generation = 1;
     CalendarState state;
-    bool present = false;
-    if (!readCalendarIfPresent(state, present, error)) return false;
-    if (present) {
-        generation = state.active_generation > state.draft_generation
-                         ? state.active_generation
-                         : state.draft_generation;
-        ++generation;
-    }
-    if (generation == 0) generation = 1;
+    bool present;
+    uint32_t last, boot;
+    if (!calendarStatus(state,present,error) || !bootstrapStatus(boot,error) ||
+        !readId("crs_seq",last,error)) return false;
+    for (auto id : {state.active_generation,state.draft_generation,state.backup_generation,boot})
+        if (id > last) last = id;
+    uint32_t generation = last + 1;
     const size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
     if (used >= total || total - used < 8192) {
         error = "not enough space in LittleFS";
         return false;
     }
-    unsigned guard = 0;
     while (generation) {
         const Path entry = probe(generationDir(generation));
         if (entry == Path::Error) { error="generation stat failed"; return false; }
         if (entry == Path::Missing && generation != state.backup_generation &&
             generation != state.active_generation && generation != state.draft_generation) break;
-        if (++guard >= 10000) { error = "generation search failed"; return false; }
         ++generation;
     }
-    if (!generation || !ensureGenerationDir(generation)) {
+    if (!generation) { error = "Исчерпаны номера ревизий"; return false; }
+    if (!writeId("crs_seq",generation,error)) return false;
+    if (!ensureGenerationDir(generation)) {
         error = "cannot create generation directory";
         return false;
     }
-    // The collector may only touch generations explicitly owned by this firmware.
-    if (!writeFileWithCrc(basePath(generation, "owner"), "gong:" + std::to_string(generation), error)) {
+    // Write only inside the directory just allocated. One small write; no
+    // shared scratch path which could collide with a pre-upgrade user file.
+    const auto owner = basePath(generation,"owner");
+    const auto payload = "gong:" + std::to_string(generation);
+    const auto marker = "CRC32 " + hex32(crc32(payload)) + "\n" + payload;
+    File file = LittleFS.open(owner.c_str(),"w");
+    const bool written = file && file.write(reinterpret_cast<const uint8_t*>(marker.data()),
+                                            marker.size()) == marker.size();
+    file.close();
+    std::string actual;
+    if (!written || !readFileWithCrc(owner,actual,error) || actual != payload) {
+        error = "Не удалось записать маркер курса";
+        LittleFS.remove(owner.c_str());
         LittleFS.rmdir(generationDir(generation).c_str());
         return false;
     }
@@ -1662,7 +1725,7 @@ bool CourseStore::generationExists(std::uint32_t generation) {
 
 bool CourseStore::validateGeneration(std::uint32_t generation,
                                      std::uint8_t expectedLength,
-                                     std::string& error) {
+                                     std::string& error, bool fresh) {
     error.clear();
     CourseMeta meta;
     if (!loadMeta(generation, meta, error)) return false;
@@ -1670,9 +1733,10 @@ bool CourseStore::validateGeneration(std::uint32_t generation,
         error = "course length mismatch";
         return false;
     }
-    if (templatesFilePresent(generation) &&
-        !prepareTemplates(generation, error)) {
-        return false;
+    if (meta.layout == kLayoutTemplates) {
+        // A cached set is not evidence that the published bytes still exist.
+        if (fresh) invalidateTemplatesFor(generation);
+        if (!prepareTemplates(generation,error)) return false;
     }
     for (std::uint8_t i = 0; i < meta.course_length; ++i) {
         course::Day day;
@@ -1684,55 +1748,41 @@ bool CourseStore::validateGeneration(std::uint32_t generation,
 namespace {
 bool references(CalendarState& state, uint32_t& boot, std::string& error) {
     bool present;
-    if (!readCalendarIfPresent(state, present, error)) return false;
-    boot = 0;
-    nvs_handle_t h;
-    esp_err_t rc = nvs_open(kNamespace, NVS_READONLY, &h);
-    if (rc == ESP_ERR_NVS_NOT_FOUND && !present) return true;
-    if (rc == ESP_OK) {
-        rc = nvs_get_u32(h, kBootstrapKey, &boot);
-        nvs_close(h);
-        if (rc == ESP_OK || rc == ESP_ERR_NVS_NOT_FOUND) return true;
-    }
-    error = "cannot read bootstrap";
-    return false;
+    if (uncertain) { error = "Требуется перезапуск после ошибки NVS"; return false; }
+    return readCalendarIfPresent(state,present,error) && readId(kBootstrapKey,boot,error);
 }
 
 bool live(const CalendarState& s, uint32_t boot, uint32_t id) {
     return id == boot || id == s.active_generation || id == s.draft_generation || id == s.backup_generation;
 }
 
-// Bounded inventory: overflow or an unreadable directory must not lead to deletion.
-struct Inventory {
-    uint32_t ids[32];
+// Cursor, not an inventory: close the directory before mutating it. Keep
+// just the next candidate in numeric order, regardless of legacy volume.
+struct Scan {
+    uint32_t after, next = 0;
     int count = 0;
-    bool add(const std::string& name) {
+    explicit Scan(uint32_t cursor = 0) : after(cursor) {}
+    void visit(const std::string& name) {
         uint32_t id;
-        if (name.empty() || name[0] != 'g' || !parseU32(name.substr(1), id) ||
-            !id || name != "g" + std::to_string(id)) return true;
-        for (int i=0; i<count; ++i) if (ids[i]==id) return true;
-        if (count == 32) return false;
-        ids[count++] = id;
-        return true;
+        if (name.empty() || name[0]!='g' || !parseU32(name.substr(1),id) ||
+            !id || name != "g" + std::to_string(id)) return;
+        ++count;
+        if (id > after && (!next || id < next)) next = id;
     }
     bool scan() {
 #ifdef ARDUINO
         DIR* root = opendir("/littlefs/course");
         if (!root) return errno == ENOENT;
-        bool ok = true;
-        while (ok) {
+        struct Close { DIR* dir; ~Close() { closedir(dir); } } close{root};
+        for (;;) {
             errno = 0;
             dirent* entry = readdir(root);
-            if (!entry) { ok = !errno; break; }
-            if (entry->d_type == DT_DIR) ok = add(entry->d_name);
+            if (!entry) return !errno;
+            if (entry->d_type == DT_DIR) visit(entry->d_name);
         }
-        closedir(root);
-        return ok;
 #else
-        for (const auto& p : host::files()) {
-            if (p.first.find("/course/g") != 0) continue;
-            if (!add(p.first.substr(8, p.first.find('/',8)-8))) return false;
-        }
+        for (const auto& dir : host::fs().dirs)
+            if (!dir.compare(0,8,"/course/")) visit(dir.substr(8));
         return true;
 #endif
     }
@@ -1740,39 +1790,57 @@ struct Inventory {
 } // namespace
 
 int CourseStore::generationCount() {
-    Inventory all;
+    Scan all;
     return all.scan() ? all.count : -1;
 }
 
 bool CourseStore::collect(std::string& error) {
+    return sweep(error,0);
+}
+
+bool CourseStore::sweep(std::string& error, uint32_t verified) {
     CalendarState state;
     uint32_t boot;
-    if (!references(state, boot, error)) return false;
-    Inventory all;
-    if (!all.scan()) { error = "cannot inventory course storage"; return false; }
-    bool validated = false;
-    for (int i=0; i<all.count; ++i) {
-        const uint32_t id = all.ids[i];
-        if (live(state, boot, id)) continue;
+    if (!references(state,boot,error)) return false;
+    if (!reclaimPendingGeneration(error)) return false;
+    const uint32_t current = state.active_generation ? state.active_generation : boot;
+    bool validated = current && current == verified;
+    uint32_t cursor = 0;
+    for (;;) {
+        Scan scan(cursor);
+        if (!scan.scan()) { error = "Ошибка обхода LittleFS"; return false; }
+        const uint32_t id = scan.next;
+        if (!id) return true;
+        cursor = id;
+        if (live(state,boot,id)) continue;
+        const auto path = basePath(id,"owner");
         std::string marker, ignored;
-        if (!readFileWithCrc(basePath(id,"owner"), marker, ignored) || marker != "gong:" + std::to_string(id)) continue;
-        if (!validated) {
-            const uint32_t current = state.active_generation ? state.active_generation : boot;
-            CourseMeta meta;
-            if (!current) continue; // unknown NVS history: preserve possible sole copy
-            if (!loadMeta(current,meta,error) ||
+        CourseMeta meta;
+        const auto type = probe(path);
+        const bool legacy = type == Path::Missing;
+        if (legacy && !loadMeta(id,meta,ignored)) {
+            // rmdir cannot remove a nonempty directory. Never recurse.
+            LittleFS.rmdir(generationDir(id).c_str());
+            continue;
+        }
+        if (!legacy && (type != Path::File || !readFileWithCrc(path,marker,ignored) ||
+                        marker != "gong:" + std::to_string(id))) continue;
+        // Before first publication only our CRC owner proves a private
+        // staging directory. Preserve unreferenced legacy courses for repair.
+        if (!current && legacy) continue;
+        if (current && !validated) {
+            if (!loadMeta(current,meta,ignored) ||
                 (state.active_generation && meta.course_length != state.course_length) ||
-                !validateGeneration(current,meta.course_length,error)) {
-                // Never delete on an uncertain live copy. A replacement import
-                // may still use a fresh directory after its own space check.
-                error.clear();
-                return true;
-            }
+                !validateGeneration(current,meta.course_length,ignored)) return true;
             validated = true;
         }
+        // Legacy meta.json is proof of ownership. Remove it last rather
+        // than manufacturing a new marker (also works on a full volume).
         if (!deleteGeneration(id,error)) return false;
+#ifdef ARDUINO
+        delay(1);
+#endif
     }
-    return true;
 }
 
 bool CourseStore::deleteGeneration(std::uint32_t generation, std::string& error) {
@@ -1784,8 +1852,8 @@ bool CourseStore::deleteGeneration(std::uint32_t generation, std::string& error)
     if (live(state,boot,generation)) { error = "protected generation"; return false; }
     for (unsigned i=0; i<course::kMaxDays+2; ++i) {
         const auto base = i < course::kMaxDays ? dayBase(generation,i) :
-            (i == course::kMaxDays ? metaBase(generation) : templateBase(generation));
-        for (const char* ext : {".json", ".tmp", ".bak"})
+            (i == course::kMaxDays ? templateBase(generation) : metaBase(generation));
+        for (const char* ext : {".tmp", ".bak", ".json"})
             if (!unlinkKnown(base+ext,error)) return false;
     }
     if (!unlinkKnown(basePath(generation,"owner"),error)) return false;
@@ -1828,18 +1896,28 @@ bool CourseStore::reclaimPendingGeneration(std::string& error) {
     error.clear();
     const std::string path = std::string(kCourseDir) + "/pending_gen";
     if (probe(path) == Path::Missing) return true;
-    error = "legacy pending marker retained";
-    return false;
+    // Removing the obsolete marker itself cannot authorize deleting data.
+    return unlinkKnown(path,error);
 }
 
 bool CourseStore::recover(std::string& error) {
     error.clear();
+    // Retry can resume a previously RUNNING record without any NVS write.
+    // After an ambiguous publication only a reboot can resolve that record.
+    if (uncertain) { error = "Требуется перезапуск после ошибки NVS"; return false; }
     CalendarState state;
     bool present = false;
     if (!readCalendarIfPresent(state, present, error)) return false;
     if (!present) {
-        error.clear();
-        return true;
+        uint32_t boot;
+        if (!bootstrapStatus(boot,error)) return false;
+        if (!boot) return true;
+        // Bootstrap has no calendar yet. Restore meta first to discover the
+        // bounded day count; reuse the exact same file recovery as ACTIVE.
+        CourseMeta meta;
+        if (!recoverBase(metaBase(boot),false,error) || !loadMeta(boot,meta,error)) return false;
+        state.active_generation = boot;
+        state.course_length = meta.course_length;
     }
     if (state.active_generation == 0 || state.course_length == 0) {
         error = "calendar has no active generation";
@@ -2433,6 +2511,10 @@ void clearTemplateExport() {
 
 }  // namespace
 
+void CourseStore::releaseExport() {
+    clearTemplateExport();
+}
+
 bool CourseStore::templateExportNames(std::vector<std::string>& out) const {
     out.clear();
     const TemplateExportState& state = templateExport();
@@ -2524,21 +2606,25 @@ bool CourseStore::nextTemplateExportChunk(std::string& chunk, bool& done,
     return true;
 }
 
-bool CourseStore::loadLastFire(LastFire& out, std::string& error) {
+bool CourseStore::lastFireStatus(LastFire& out, bool& present, std::string& error) {
+    present = false;
     error.clear();
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, true)) {
-        error = "cannot open NVS";
-        return false;
-    }
-    if (!prefs.isKey(kLastFireKey)) {
-        prefs.end();
-        error = "last_fire not found";
-        return false;
-    }
-    const String raw = prefs.getString(kLastFireKey, "");
-    prefs.end();
-    return readLastFireBlob(toStd(raw), out, error);
+    nvs_handle_t handle;
+    char raw[128];
+    size_t size = sizeof(raw);
+    esp_err_t rc = nvs_open(kNamespace,NVS_READONLY,&handle);
+    if (rc != ESP_OK) { error = "cannot open NVS"; return false; }
+    rc = nvs_get_str(handle,kLastFireKey,raw,&size);
+    nvs_close(handle);
+    if (rc == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (rc != ESP_OK) { error = "last_fire read failed"; return false; }
+    present = true;
+    return readLastFireBlob(raw,out,error);
+}
+
+bool CourseStore::loadLastFire(LastFire& out, std::string& error) {
+    bool present;
+    return lastFireStatus(out,present,error) && present;
 }
 
 bool CourseStore::saveLastFire(const LastFire& value, std::string& error) {

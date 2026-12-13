@@ -251,7 +251,7 @@ tr:hover td { background: rgba(79,158,248,.04); }
   <!-- ── Courses ── -->
   <div class="card" id="sectionCourses">
     <div class="card-title">
-      Courses
+      Курсы
       <button class="collapse-btn" onclick="toggleCard('sectionCourses')">&#9662;</button>
     </div>
     <div class="card-body">
@@ -267,20 +267,20 @@ tr:hover td { background: rgba(79,158,248,.04); }
         <div id="crPreviewText" style="font-size:.85rem;line-height:1.6"></div>
         <div class="btn-group" style="margin-top:10px">
           <button class="btn btn-green" id="crApplyBtn" onclick="crApply()">Опубликовать (Apply)</button>
-          <button class="btn btn-ghost" onclick="crCancel()">Отмена</button>
+          <button class="btn btn-ghost" onclick="crCancel()">Скрыть</button>
         </div>
       </div>
 
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:16px">
         <span style="color:var(--muted);font-size:.8rem">День для активации:</span>
         <select id="crActivateDay" onchange="crSyncActivate()" style="padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text)"></select>
-        <button class="btn btn-yellow" id="crActivateBtn" onclick="crActivate()" disabled>Activate this day</button>
+        <button class="btn btn-yellow" id="crActivateBtn" onclick="crActivate()" disabled>Активировать этот день</button>
       </div>
 
       <p style="color:var(--muted);font-size:.78rem;margin-top:10px">
         JSON — единственный источник структуры курса: длина курса равна числу дней в файле (1–47),
         после последнего дня снова идёт день 00. «Опубликовать» заменяет действующий курс целиком,
-        но звонки не запускает: выберите день и нажмите «Activate this day» — это задаёт точку отсчёта,
+        но звонки не запускает: выберите день и нажмите «Активировать этот день» — это задаёт точку отсчёта,
         дальше дни переключаются автоматически и бесконечно. Обычная правка событий дня выполняется
         в карточке Schedule без Apply.
       </p>
@@ -560,14 +560,16 @@ var diagTimer=null;
     group('Система');row('Версия прошивки',d.fw);row('Коммит сборки',d.git?.replace('-dirty',' + изменения'));
     row('Без перезагрузки',Number.isFinite(d.up)?`${Math.floor(d.up/86400)} д ${Math.floor(d.up/3600)%24} ч ${Math.floor(d.up/60)%60} мин`:null);
     row('Последний запуск',({'power-on':'Подача питания','software restart':'Программный перезапуск','external reset':'Внешний сброс','deep sleep':'Выход из сна','brownout (power dip)':'Просадка питания','crash (panic)':'Сбой программы','interrupt watchdog':'Сторожевой таймер прерываний','task watchdog (hang)':'Зависание задачи','watchdog':'Сторожевой таймер'})[d.reset]);
-    row('Дата и время',d.now);
+    row('Дата и время',d.now);row('Часы RTC',['Не обнаружены','Время недостоверно','Время достоверно'][d.rtc]);
     group('Оперативная память');row('Всего',bytes(d.heap));row('Свободно',bytes(d.free));row('Минимум свободной',bytes(d.min));row('Крупнейший блок',bytes(d.block));meter(d.heap,d.heap-d.free);
     group('Flash-память');row('Физический объём',bytes(d.flash));row('Раздел приложения',bytes(d.app));row('Прошивка',bytes(d.image));row('Свободно в разделе',bytes(d.app-d.image));meter(d.app,d.image);
     group('Хранилище LittleFS');row('Состояние',d.mounted==null?null:d.mounted?'Смонтировано':'Ошибка монтирования');row('Возраст снимка',d.age==null?null:d.age+' с');row('Всего',bytes(d.fs));row('Занято',bytes(d.used));row('Свободно',bytes(d.fs-d.used));meter(d.fs,d.used);
-    row('Каталоги поколений',d.generations);row('Активное поколение',d.active);row('Резервное поколение',d.backup);
-    group('Расписание');row('Курс',d.course);row('Индекс дня',d.day);row('Дней в цикле',d.days);row('Планировщик',d.running==null?null:d.suspended?'Приостановлен':d.running?'Работает':'Остановлен');
+    row('Активный слот',d.active?'g'+d.active:null);
+    row('Второй слот',d.draft==null?null:d.draft?'Черновик g'+d.draft:'Свободен');
+    row('Очистка',d.cleanup==null?null:d.cleanup?'Есть дополнительные каталоги':'Не требуется');
+    group('Расписание');row('Курс',d.course);row('Черновик',d.draft===0?'Нет':d.draftName);row('Индекс дня',d.day);row('Дней в цикле',d.days);row('Планировщик',d.running==null?null:d.suspended?'Приостановлен':d.running?'Работает':'Остановлен');
     if(d.pending)row('Правки','Ожидают записи');row('Последний гонг по расписанию',d.last);row('Следующий гонг',d.next);
-    group('Оборудование');row('Часы RTC',['Не обнаружены','Время недостоверно','Время достоверно'][d.rtc]);row('Аудио',['Ошибка запуска','Ожидание','Прогрев или воспроизведение'][d.audio]);row('Wi-Fi',['Выключен','Клиент','Точка доступа','Точка доступа + клиент'][d.wifi]);
+    group('Оборудование');row('Аудио',['Ошибка запуска','Ожидание','Прогрев или воспроизведение'][d.audio]);row('Wi-Fi',['Выключен','Клиент','Точка доступа','Точка доступа + клиент'][d.wifi]);
     if(d.wifi&1)row('Клиент Wi-Fi',d.connected?'Подключён':'Не подключён');
   }
   async function refresh(storage=false) {
@@ -596,6 +598,7 @@ var diagTimer=null;
 let liveSchedules = [];   // entries of the ACTIVE day — what actually fires, and what CRUD edits
 let viewSchedules = [];   // entries currently shown in the table (== liveSchedules unless previewing another day)
 let editId        = null;
+let editCourse = 0, editDay = -1;
 let schedDayView  = -1;
 let activeDayNum  = -1;
 let dayCount      = 13;
@@ -609,8 +612,7 @@ let availableTracks = [];
 document.addEventListener('DOMContentLoaded', () => {
   initCards();
   loadTracks();
-  refreshAll();
-  crLoad();
+  crLoad().finally(refreshAll);
   setInterval(refreshAll, 5000);
   setInterval(crLoad, 30000);
   setInterval(updateClock, 1000);
@@ -684,21 +686,29 @@ function updateCountdown() {
 // pileup was what made clicks take minutes to take effect. refreshInFlight
 // still guards against a slow response overlapping the next 5s tick.
 let refreshInFlight = false;
+let courseEpoch = 0, metaRequest = 0;
 async function refreshAll() {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const epoch = courseEpoch;
   try {
     const r = await fetch('/api/state');
     if (!r.ok) { document.getElementById('wifiStat').innerHTML = '<span class="dot dot-red"></span>Server error ' + r.status; return; }
     const d = await r.json();
+    if (epoch !== courseEpoch) return;
     applyAuth(d.auth);      // before applyStatus: the alert banner reads authOpen
     schedFetchFailed = d.schedule === null;   // device ran out of memory building it — keep the last copy
     applyStatus(d.status);
     if (!schedFetchFailed) applySchedule(d.schedule);
     else if (d.days && d.days.active >= 0) {
       // Fallback: the active day's file — the device streams it without a big buffer.
-      try { applySchedule(await (await fetch('/api/day?n=' + d.days.active)).json()); } catch { /* keep the last copy */ }
+      try {
+        const rows = await (await fetch('/api/day?n=' + d.days.active)).json();
+        if (epoch !== courseEpoch) return;
+        applySchedule(rows);
+      } catch { /* keep the last copy */ }
     }
+    if (epoch !== courseEpoch) return;
     await applyDays(d.days);
     applyDevice(d.device);
     applyWifi(d.wifi);
@@ -722,8 +732,8 @@ function applyAlerts(d) {
   if (d.fs_ok === false) a.push('❌ Файловая система не смонтирована — нет звука и расписания. Залейте данные: <code>pio run -t uploadfs</code>.');
   if (d.device_error) a.push('🔴 Есть активная ошибка устройства: индикатор мигает 5 Гц. Проверьте файловую систему, время, курс, аудио и настройки реле.');
   if (d.sched_error) a.push('❌ Файл активного дня не читается — расписание пустое. Активируйте день заново.');
-  if (d.waiting_for_course) a.push('ℹ️ Курс не опубликован: звонки не выполняются. Загрузите JSON в карточке <b>Courses</b> и нажмите «Опубликовать (Apply)», затем «Activate this day».');
-  else if (d.run_mode === 'legacy') a.push('ℹ️ Работает legacy-расписание (старые файлы дней, без JSON-курса). Чтобы перейти на курс, загрузите JSON в карточке <b>Courses</b>.');
+  if (d.waiting_for_course) a.push('ℹ️ Курс не опубликован: звонки не выполняются. Загрузите JSON в карточке <b>Курсы</b> и нажмите «Опубликовать (Apply)», затем «Активировать этот день».');
+  else if (d.run_mode === 'legacy') a.push('ℹ️ Работает legacy-расписание (старые файлы дней, без JSON-курса). Чтобы перейти на курс, загрузите JSON в карточке <b>Курсы</b>.');
   if (d.suspended) a.push('⏸️ Курс остановлен после ошибки загрузки — гонги не звонят. Устраните причину и нажмите <button class="btn btn-yellow btn-sm" onclick="courseRetry()">Проверить восстановление</button>.');
   if (!d.time) a.push('❌ Время не установлено — гонги не звучат. Подключите WiFi с интернетом, проверьте батарейку DS3231 или установите время вручную.');
   if (d.crash_count > 0 && d.reset_reason && !/power-on|software|external/.test(d.reset_reason))
@@ -803,9 +813,11 @@ function applyStatus(d) {
 // Schedule
 // ─────────────────────────────────────────────
 async function loadSchedules() {
+  const epoch = courseEpoch;
   try {
     const r = await fetch('/api/schedule');
-    applySchedule(await r.json());
+    const rows = await r.json();
+    if (epoch === courseEpoch) applySchedule(rows);
   } catch { /* ignore */ }
 }
 
@@ -840,8 +852,8 @@ function renderSchedule() {
 }
 
 async function deleteSched(id) {
-  if (!confirm('Delete this schedule?')) return;
-  const r = await fetch('/api/day/entry?day=' + schedDayView + '&id=' + id,
+  if (!confirm('Удалить событие?')) return;
+  const r = await fetch('/api/day/entry?day=' + schedDayView + '&id=' + id + '&active=' + (crMeta?.active_generation || 0),
     { method: 'DELETE', headers: { 'X-Gong-Request': '1' } });
   if (r.ok) { toast('Deleted', 'ok'); await reloadDayView(); }
   else        toast('Error', 'err');
@@ -851,15 +863,8 @@ async function deleteSched(id) {
 // day this also refreshes the countdown; if it's a template preview, only
 // the table updates — nothing live changes.
 async function reloadDayView() {
-  if (isPreview) {
-    try {
-      const r = await fetch('/api/day?n=' + schedDayView);
-      viewSchedules = await r.json();
-      renderSchedule();
-    } catch { /* ignore */ }
-  } else {
-    await loadSchedules();   // refreshes liveSchedules + viewSchedules + countdown
-  }
+  if (isPreview) await updateSchedView();
+  else await loadSchedules();
 }
 
 // ─────────────────────────────────────────────
@@ -970,7 +975,9 @@ function fillTrackSelect(selected) {
 }
 
 function openAddModal() {
+  if (schedDayView < 0) { toast('Дождитесь загрузки расписания', 'err'); return; }
   editId = null;
+  editCourse = crMeta?.active_generation || 0; editDay = schedDayView;
   document.getElementById('modalTitle').textContent =
     isPreview ? 'Add to Day ' + pad(schedDayView) + ' (template)' : 'Add Schedule';
   document.getElementById('mHour').value  = 8;
@@ -987,6 +994,7 @@ function openEditModal(id) {
   const s = viewSchedules.find(x => x.id === id);
   if (!s) return;
   editId = id;
+  editCourse = crMeta?.active_generation || 0; editDay = schedDayView;
   document.getElementById('modalTitle').textContent =
     isPreview ? 'Edit Day ' + pad(schedDayView) + ' (template)' : 'Edit Schedule';
   document.getElementById('mHour').value    = s.hour;
@@ -1024,7 +1032,7 @@ async function saveModal() {
   // Always goes through the day-scoped endpoint — backend routes it to the
   // live schedule automatically when schedDayView is the active day, or
   // writes straight into the template file otherwise (see sched_addToDay).
-  const base = '/api/day/entry?day=' + schedDayView;
+  const base = '/api/day/entry?day=' + editDay + '&active=' + editCourse;
   let r;
   if (editId) {
     r = await postJSON(base + '&id=' + editId, payload, 'PUT');
@@ -1253,17 +1261,37 @@ async function saveDevice() {
 // activates one day. Day switching after that is automatic and endless.
 // ─────────────────────────────────────────────
 let crMeta = null;      // last /api/course/meta snapshot
-let crPending = null;   // {text, name, days, events, version} ready to publish
+let crPending = null;   // Confirmed draft; never retain the uploaded JSON.
 
 async function crLoad() {
+  const request = ++metaRequest;
   try {
     const r = await fetch('/api/course/meta');
     const d = await r.json();
+    if (request !== metaRequest) return;
     if (!d || d.ok === false) { crRenderStatus(null, d && d.err); return; }
+    if (d.draft_error) crCancel();
+    else if (!crPending && d.draft_dirty && d.revision) {
+      crPending = {revision:d.revision,name:d.name,days:d.length};
+      document.getElementById('crPreview').style.display='';
+      document.getElementById('crPreviewText').textContent='Сохранённый черновик: '+d.name+' · дней: '+d.length;
+      document.getElementById('crApplyBtn').style.display='';
+    }
+    if(d.has_course && d.active_length) d.length=d.active_length;
+    if ((crMeta?.active_generation || 0) !== (d.active_generation || 0)) {
+      // A cached event id is valid only for the course that supplied it.
+      // Invalidate rows and in-flight responses before publishing new tokens.
+      ++courseEpoch;
+      ++dayRequest;
+      liveSchedules = [];
+      viewSchedules = [];
+      schedDayView = activeDayNum = -1;
+      renderSchedule();
+    }
     crMeta = d;
     crRenderStatus(d);
     crRenderDays(d);
-  } catch { crRenderStatus(null, 'network error'); }
+  } catch { crRenderStatus(null, 'нет связи'); }
 }
 
 function crRenderStatus(d, err) {
@@ -1272,7 +1300,7 @@ function crRenderStatus(d, err) {
   if (!d) { el.textContent = 'Состояние курса недоступно: ' + (err || 'error'); return; }
   if (!d.has_course) {
     el.textContent = d.draft_dirty
-      ? 'Курс не опубликован (файл проверен, ожидает Apply).'
+      ? 'Курс не опубликован. Черновик сохранён.'
       : 'Курс не опубликован. Загрузите JSON.';
     return;
   }
@@ -1281,11 +1309,11 @@ function crRenderStatus(d, err) {
   flags.push(d.running ? 'RUNNING' : 'APPLIED');
   const day = d.day_index >= 0 ? ' · активный день ' + pad(d.day_index) : '';
   const mode = d.run_mode ? ' · режим: ' + d.run_mode : '';
-  el.textContent = 'Курс: ' + (d.name || '—') +
+  el.textContent = 'Курс: ' + (d.draft_dirty ? 'g'+d.active_generation : d.name || '—') +
     ' · дней: ' + d.length +
     ' · поколение: ' + d.active_generation +
     ' · ' + flags.join(' / ') + day + mode +
-    (d.draft_dirty ? ' · черновик не опубликован' : '');
+    (d.draft_error ? ' · черновик недоступен' : d.draft_dirty ? ' · черновик не опубликован' : '');
 }
 
 // Activate is only usable with a published course and a valid day index; the
@@ -1319,6 +1347,8 @@ async function crPick(input) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file) return;
+  const expected = crPending?.revision || crMeta?.revision;
+  if (!expected) { toast('Нет ревизии курса. Обновите страницу.', 'err'); return; }
   let text;
   try { text = await file.text(); } catch { toast('Не удалось прочитать файл', 'err'); return; }
   let d;
@@ -1341,10 +1371,19 @@ async function crPick(input) {
     out.innerHTML = '<b style="color:var(--red)">Файл отклонён:</b> ' + esc(d && d.err || 'неизвестная ошибка');
     return;
   }
-  crPending = { text: text, name: d.name || '', days: d.days, events: d.events, version: d.version };
+  let imp;
+  try {
+    const result = await fetch('/api/course/import?revision=' + encodeURIComponent(expected), {
+      method:'POST', headers:{'Content-Type':'application/json','X-Gong-Request':'1'}, body:text
+    });
+    imp = await result.json();
+  } catch { toast('Нет подтверждения импорта. Обновите страницу.', 'err'); return; }
+  if (!imp?.ok || !imp.revision) { toast(imp?.err || 'Не удалось сохранить черновик. Обновите страницу.', 'err'); return; }
+  if (crMeta) crMeta.revision = imp.revision;
+  crPending = { revision: imp.revision, name: d.name || '', days: d.days, events: d.events, version: d.version };
   apply.style.display = '';
   apply.disabled = false;
-  out.innerHTML = '<b style="color:var(--green)">Проверка пройдена.</b><br>' +
+  out.innerHTML = '<b style="color:var(--green)">Черновик сохранён.</b><br>' +
     'Курс: ' + esc(crPending.name || 'без имени') + '<br>' +
     'Формат: JSON v' + esc(String(crPending.version)) +
     ' · дней: ' + esc(String(crPending.days)) +
@@ -1362,25 +1401,14 @@ function crCancel() {
 async function crApply() {
   if (!crPending) return;
   if (!confirm('Опубликовать курс «' + (crPending.name || 'без имени') + '» (' + crPending.days + ' дн.)?\n' +
-               'Действующий курс будет заменён. Звонки не начнутся, пока вы не нажмёте «Activate this day».')) return;
+               'Действующий курс будет заменён. Звонки не начнутся, пока вы не нажмёте «Активировать этот день».')) return;
   const btn = document.getElementById('crApplyBtn');
   if (btn) btn.disabled = true;
   try {
-    let imp;
-    try {
-      const r = await fetch('/api/course/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Gong-Request': '1' },
-        body: crPending.text
-      });
-      imp = await r.json();
-    } catch { toast('Нет связи с устройством', 'err'); return; }
-    if (!imp || !imp.ok) { toast((imp && imp.err) || 'Импорт отклонён', 'err'); return; }
-    if (!imp.revision) { toast('Не удалось подтвердить черновик', 'err'); return; }
-    const ap = await postJSON('/api/course/apply?revision='+imp.revision, {});
+    const ap = await postJSON('/api/course/apply?revision='+encodeURIComponent(crPending.revision), {});
     if (!ap || !ap.ok) { toast((ap && ap.err) || 'Apply не выполнен', 'err'); return; }
     crCancel();
-    toast('Курс опубликован. Выберите день и нажмите «Activate this day».', 'ok');
+    toast('Курс опубликован. Выберите день и нажмите «Активировать этот день».', 'ok');
     await crLoad();
     await loadSchedules();
     await loadDaysStatus();
@@ -1394,9 +1422,13 @@ async function crExport() {
     const r = await fetch('/api/course/export?source=active');
     if (!r.ok) { toast('Экспорт недоступен', 'err'); return; }
     const blob = await r.blob();
+    const exported = JSON.parse(await blob.text());
+    if (blob.size>49152 && !confirm('Экспорт превышает 49 152 байта. Его нельзя загрузить обратно без сокращения. Всё равно сохранить?')) return;
+    if (exported.format!=='gong-course' || !Array.isArray(exported.days) || !exported.days.length)
+      throw Error();
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'gong-course-v2.json';
+    a.download = exported.version === 1 ? 'gong-course-v1.json' : 'gong-course-v2.json';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1411,7 +1443,7 @@ async function crActivate() {
   if (!Number.isInteger(i) || i < 0 || i >= crMeta.length) { toast('Выберите день', 'err'); return; }
   if (!confirm('Активировать день ' + pad(i) + ' как точку отсчёта?\n' +
                'Дальше дни переключаются автоматически; текущий MP3 будет остановлен.')) return;
-  const d = await postJSON('/api/course/activate?i=' + i, {});
+  const d = await postJSON('/api/course/activate?i=' + i + '&active=' + crMeta.active_generation, {});
   if (d && d.ok) {
     toast('День ' + pad(i) + ' активирован', 'ok');
     await crLoad();
@@ -1490,9 +1522,11 @@ function togglePass(id, btn) {
 // Day Templates
 // ─────────────────────────────────────────────
 async function loadDaysStatus() {
+  const epoch = courseEpoch;
   try {
     const r = await fetch('/api/days');
-    await applyDays(await r.json());
+    const days = await r.json();
+    if (epoch === courseEpoch) await applyDays(days);
   } catch { /* ignore */ }
 }
 
@@ -1501,7 +1535,7 @@ async function applyDays(d) {
   activeDayNum = d.active;
   dayCount     = d.count || 13;
   courseEnded  = !!d.ended;
-  if (schedDayView < 0) schedDayView = activeDayNum >= 0 ? activeDayNum : 0;
+  if (schedDayView < 0 || schedDayView >= dayCount) schedDayView = activeDayNum >= 0 ? activeDayNum : 0;
   await updateSchedView();
 }
 
@@ -1515,20 +1549,27 @@ function schedNavDay(delta) {
   updateSchedView();
 }
 
+let dayRequest = 0;
 async function updateSchedView() {
-  isPreview = (schedDayView !== activeDayNum);
+  const request = ++dayRequest, day = schedDayView;
+  isPreview = (day !== activeDayNum);
   renderSchedDayHeader();
-
+  renderSchedBanner();
   if (isPreview) {
+    // Row ids are day-local. Never expose yesterday's actions under a new
+    // day header, or let a slower request overwrite a newer selection.
+    viewSchedules = [];
+    renderSchedule();
     try {
-      const r = await fetch('/api/day?n=' + schedDayView);
-      viewSchedules = await r.json();
-    } catch { viewSchedules = []; }
+      const r = await fetch('/api/day?n=' + day);
+      const rows = await r.json();
+      if (request !== dayRequest || !r.ok || !Array.isArray(rows)) return;
+      viewSchedules = rows;
+    } catch { return; }
   } else {
     viewSchedules = liveSchedules;
   }
   renderSchedule();
-  renderSchedBanner();
 }
 
 function renderSchedDayHeader() {
@@ -1557,7 +1598,7 @@ function renderSchedBanner() {
     el.style.color = 'var(--muted)';
     el.textContent = 'Редактирование шаблона Дня ' + pad(schedDayView) +
       ' — этот день сейчас НЕ активен, изменения сохранятся в шаблоне и вступят в силу, ' +
-      'когда день будет активирован (автоматически в полночь или кнопкой «Activate this day» в карточке Courses).';
+      'когда день будет активирован (автоматически в полночь или кнопкой «Активировать этот день» в карточке Courses).';
   } else if (courseEnded) {
     el.style.display = '';
     el.style.background = 'rgba(248,195,79,.12)';

@@ -17,6 +17,7 @@ constexpr esp_err_t ESP_ERR_NVS_NOT_FOUND = 0x1102;
 constexpr esp_err_t ESP_ERR_NVS_TYPE_MISMATCH = 0x1103;
 constexpr esp_err_t ESP_ERR_NVS_NOT_ENOUGH_SPACE = 0x1105;
 constexpr esp_err_t ESP_ERR_NVS_INVALID_NAME = 0x1106;
+constexpr esp_err_t ESP_ERR_NVS_REMOVE_FAILED = 0x1108;
 constexpr esp_err_t ESP_ERR_NVS_KEY_TOO_LONG = 0x1109;
 constexpr esp_err_t ESP_ERR_NVS_INVALID_LENGTH = 0x110c;
 namespace host {
@@ -38,7 +39,7 @@ struct Cell {
 struct PowerCut : std::exception {
     const char* what() const noexcept override { return "injected power cut"; }
 };
-enum class Action { None, ErrorBefore, ErrorDurable, CutBefore, CutAfter, ReadMismatch };
+enum class Action { None, ErrorBefore, ErrorDurable, VisibleAfterReboot, CutBefore, CutAfter, ReadMismatch };
 struct Fault {
     std::string operation, key;
     Action action = Action::None;
@@ -55,6 +56,7 @@ struct NvsModel {
     std::function<void()> beforeWrite;
     std::function<void(const std::string&,const std::string&)> beforeOperation;
     std::function<void(const char*)> afterU64Read;
+    bool uncertain = false;
     bool namespacePresent = false;
     unsigned int writes = 0, commits = 0, reads = 0;
     void seed(const std::string& key, const Cell& cell) {
@@ -78,7 +80,7 @@ struct NvsModel {
         return Action::None;
     }
     void reboot() {
-        visible=durable; handles.clear(); nextHandle=1; lastKey.clear();
+        uncertain=false; visible=durable; handles.clear(); nextHandle=1; lastKey.clear();
         beforeWrite=nullptr; beforeOperation=nullptr; afterU64Read=nullptr; fault.armed=false;
     }
     std::string full(nvs_handle_t handle, const char* key) const {
@@ -93,6 +95,10 @@ inline esp_err_t set(nvs_handle_t h, const char* key, const Cell& cell) {
     const Action a=m.event("set",key);
     if (a==Action::CutBefore) throw PowerCut();
     if (a==Action::ErrorBefore) return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+    if (a==Action::VisibleAfterReboot) {
+        m.durable[m.full(h,key)]=cell;
+        return ESP_ERR_NVS_REMOVE_FAILED;
+    }
     m.lastKey=key; m.visible[m.full(h,key)]=cell;
     if (a==Action::ErrorDurable) {
         m.durable[m.full(h,key)]=cell; return ESP_FAIL;

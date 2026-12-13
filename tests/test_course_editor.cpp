@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -102,6 +103,7 @@ void resetHost() {
     host::nvs().beforeWrite = nullptr;
     host::nvs().beforeOperation = nullptr;
     host::nvs().afterU64Read = nullptr;
+    host::nvs().uncertain = false;
     host::nvs().namespacePresent = false;
     host::nvs().writes = 0;
     host::nvs().commits = 0;
@@ -404,6 +406,7 @@ void testIndexGuards() {
     check(!course_editor::clearDay(14, error), "clear past the end rejected");
     check(!course_editor::saveDay(14, kOneEventDay, error), "save past the end rejected");
 
+    check(!course_editor::insertDay(14,true,error),"cannot copy absent day at end");
     check(course_editor::insertDay(14, false, error), "insert at the end allowed");
     check(course_editor::info(info, error), "info after append");
     check(info.length == 15, "appended day grows the course");
@@ -425,7 +428,7 @@ void testStructuralWriteFailure() {
     check(course_editor::dayJson(0, dayBefore, error), "day 0 readable before fault");
 
     host::fs().failWrite = true;
-    host::fs().path = generationPath(before.active_generation + 2, "meta.tmp");
+    host::fs().path = generationPath(host::nvs().durable.at("gong/crs_seq").number + 1, "meta.tmp");
     const bool inserted = course_editor::insertDay(0, false, error);
     host::fs().failWrite = false;
     host::fs().path.clear();
@@ -505,6 +508,14 @@ void testCorruptDraftGeneration() {
 
     const std::string meta = generationPath(before.draft_generation, "meta.json");
     check(host::files().count(meta) == 1, "draft meta file exists");
+    const auto saved = host::files().at(meta);
+    host::files().erase(meta);
+    check(!course_editor::applyDraft(error), "missing draft must not reapply active");
+    host::files()[meta] = saved;
+    host::fs().failRead=true;
+    host::fs().path=meta;
+    check(!course_editor::applyDraft(error), "unreadable draft must not reapply active");
+    host::fs().failRead=false;
     host::files()[meta] = "{\"corrupt\":true}";
 
     course_editor::Info info;
@@ -653,8 +664,9 @@ void testBootstrapApply() {
     check(course_editor::dayJson(0, day0, error), "day readable after reboot");
     check(hasCalendar(), "calendar still present after reboot");
 
-    // A second apply of the already published course keeps the binding APPLIED.
-    check(course_editor::applyDraft(error), "second apply is accepted");
+    check(!course_editor::applyDraft(error), "second Apply requires a draft");
+    check(!course_editor::saveDay(0,"[bad]",error) && !course_editor::insertDay(99,false,error),"invalid first edits");
+    check(course_editor::info(info,error) && !info.draftDirty,"failed edits cannot publish a clone");
     const course_store::CalendarState second = calendar();
     check(second.active_generation == draft, "second apply keeps the generation");
     check(second.flags == course_store::kApplied, "second apply keeps APPLIED");
@@ -1149,6 +1161,146 @@ std::string compactCourseJsonV1(int days, int templateCount, int perTemplate) {
     }
     doc += "]}";
     return doc;
+}
+
+void testReviewExport() {
+    resetHost();
+    std::string error;
+    bool ok=false;
+    const std::string unnamed=R"({"format":"gong-course","version":1,"templates":{"t":[{"hour":1,"min":0}]},"days":["t"]})";
+    check(course_editor::importCourseAuto(unnamed,error) && course_editor::applyDraft(error),"unnamed v1");
+    const auto compact=exportToString(course_editor::kExportActive,error,ok);
+    check(ok && compact.size()<=unnamed.size(),"do not expand unnamed template course");
+    for (const auto& key : {"t\\b","t\\f"}) {
+        resetHost();
+        const std::string doc=std::string(R"({"format":"gong-course","version":1,"templates":{")")+key+
+            R"(":[{"hour":1,"min":0}]},"days":[")"+key+R"("]})";
+        check(course_editor::importCourseAuto(doc,error) && course_editor::applyDraft(error),"escaped template name");
+        const auto output=exportToString(course_editor::kExportActive,error,ok);
+        check(ok && output==doc && course_editor::importCourseAuto(output,error),"short control escape roundtrip");
+    }
+    for (int variant : {25,30,31,32,33,34}) {
+        const int count = std::min(31,variant);
+        resetHost();
+        std::string doc=R"({"format":"gong-course","version":2,"name":"X\tY","course_length":)"+std::to_string(count)+R"(,"days":[)";
+        for (int d=0;d<count;++d) {
+            if (d) doc+=',';
+            doc+="{\"events\":[";
+            for (int i=0;i<32;++i) {
+                if (i) doc+=',';
+                doc+="{\"hour\":0,\"min\":"+std::to_string(i);
+                if (count==31) doc+=R"(,"desc":"abcdefghijklmnopqr")";
+                if (count==30) doc+=R"(,"desc":"a\tb\tc\td")";
+                doc+='}';
+            }
+            doc+="]}";
+        }
+        doc+="]}";
+        if (variant>=32) {
+            doc.insert(doc.find("\"hour\""),"\"id\":2,");
+            if (variant==33) {
+                doc.erase(doc.find("\"name\""),doc.find("\"days\"")-doc.find("\"name\""));
+                doc.insert(doc.find("\"hour\"",doc.find("\"hour\"")+1),"\"id\":1,");
+            }
+        }
+        if (variant==34) {
+            doc.replace(doc.find(":2,")+1,1,"1");
+            doc.erase(doc.find("\"name\""),doc.find("\"days\"")-doc.find("\"name\""));
+            for (size_t n=0; (n=doc.find("{\"events\":[",n))!=std::string::npos; ++n) {
+                doc.erase(n,10);
+                doc.erase(doc.find("]}",n)+1,1);
+            }
+        }
+        if (count==31) {
+            size_t pos=0;
+            while (doc.size()<49152) {
+                pos=doc.find("abcdefghijklmnopqr",pos);
+                if (pos==std::string::npos) break;
+                const auto extra = std::min<size_t>(2,49152-doc.size());
+                doc.insert(pos,extra,'z'); pos+=18+extra;
+            }
+            check(doc.size()==49152,"maximum compact document without padding");
+        }
+        course_editor::Inspection info;
+        for (const auto& bad : {"+2","02","2.","2e"}) {
+            auto invalid=doc;
+            invalid.replace(doc.find("\"version\":")+10,1,bad);
+            check(!course_editor::inspectCourse(invalid,info,error),"invalid JSON number");
+        }
+        check(course_editor::importCourseAuto(doc,error),"dense import: "+error);
+        check(!course_editor::beginExport(course_editor::kExportActive,error),"bootstrap is not active");
+        check(course_editor::applyDraft(error),"dense apply");
+        auto out=exportToString(course_editor::kExportActive,error,ok);
+        std::cout<<"dense roundtrip "<<doc.size()<<" -> "<<out.size()<<"\n";
+        check(ok && out.find('\t')==std::string::npos,"escape course name");
+        check(out.size()<=49152 && course_editor::inspectCourse(out,info,error) && info.events==static_cast<unsigned>(count*32) &&
+              course_editor::importCourseAuto(out,error),"dense export is restorable");
+        if (variant>=32) {
+            course::Course parsed;
+            check(course::fromJson(out,parsed,error) && parsed.days[0].events[0].id==2 &&
+                  parsed.days[0].events[1].id==(variant!=33 ? 3u : 1u) &&
+                  parsed.days[0].events.back().id==(variant!=33 ? 33u : 32u),"preserve mixed ids");
+        }
+    }
+}
+
+void testStorageLimits() {
+    resetHost();
+    std::string error;
+    course_editor::Inspection info;
+    std::ifstream fixture("server/courses/gong-course-gong1.json");
+    const std::string original((std::istreambuf_iterator<char>(fixture)),{});
+    check(course_editor::importCourseAuto(original,error) && course_editor::applyDraft(error),"operator fixture: "+error);
+    const auto active = calendar().active_generation;
+    auto doc = compactCourseJsonV1(47,32,1);
+    doc.resize(49152,' ');
+    check(course_editor::inspectCourse(doc,info,error) && course_editor::importCourseAuto(doc,error),"49152 bytes and 32 templates");
+    const auto draft = calendar().draft_generation;
+    for (const auto& bad : {doc+" ", compactCourseJsonV1(48,1,1),compactCourseJsonV1(33,33,1),
+                            bigCourseJsonV2(1,33,"overflow"),std::string("{broken")}) {
+        check(!course_editor::inspectCourse(bad,info,error),"reject invalid or oversized JSON");
+        check(!course_editor::importCourseAuto(bad,error) && calendar().draft_generation==draft,"preserve good draft");
+    }
+    host::files()[generationPath(draft,"templates.json")]="bad";
+    check(!course_editor::applyDraft(error) && calendar().active_generation==active,"warm cache cannot mask damaged template");
+}
+
+void testCompactStructure() {
+    for (int kind : {0,1,2}) {
+        resetHost();
+        course_store::CourseStore store;
+        std::string error;
+        check(course_editor::importCourseAuto(compactCourseJsonV1(14,3,8),error) &&
+              course_editor::applyDraft(error),"seed compact structure");
+        const auto active=calendar().active_generation;
+        const bool changed=kind==0 ? course_editor::deleteDay(1,error) : course_editor::insertDay(1,kind==2,error);
+        check(changed && calendar().active_generation==active,"structural draft: "+error);
+        if (!changed) continue;
+        check(course_editor::applyDraft(error),"apply structural draft");
+        host::nvs().reboot();
+        store.invalidateTemplates();
+        check(store.recover(error),"recover compact structure");
+        bool ok=false;
+        const auto doc=exportToString(course_editor::kExportActive,error,ok);
+        course_editor::Inspection info;
+        check(ok && course_editor::inspectCourse(doc,info,error) && info.version==1 &&
+              info.length==(kind==0?13:15) && info.events==(kind==0?104:kind==1?112:120),"compact layout and event count");
+        course::Course parsed;
+        check(course::fromJson(doc,parsed,error),"parse exported structure");
+        for (size_t i=0;i<parsed.days.size();++i) {
+            const auto& day=parsed.days[i];
+            if (kind==1 && i==1) {
+                check(day.hasOwnEvents && day.events.empty(),"inserted empty day");
+                continue;
+            }
+            const size_t source=kind==0 ? i+(i>=1) : i-(i>1);
+            std::vector<course::Event> events;
+            check(day.templateName=="t"+std::to_string(source%3) &&
+                  course::resolvedEvents(parsed,i,events,error) && events.size()==8 &&
+                  events[0].description=="Практика "+std::to_string(source%3)+"-0","template order and content");
+        }
+        check(course_editor::importCourseAuto(doc,error),"reimport compact structure");
+    }
 }
 
 void testCompactImport() {
@@ -1849,6 +2001,8 @@ int main() {
     runGroup("structural write failure", testStructuralWriteFailure);
     runGroup("short write keeps day", testShortWriteKeepsDay);
     runGroup("apply nvs failure", testApplyNvsFailure);
+    runGroup("review export",testReviewExport);
+    runGroup("storage limits", testStorageLimits);
     runGroup("corrupt draft generation", testCorruptDraftGeneration);
     runGroup("export fault", testExportFault);
     runGroup("bootstrap without course", testBootstrapWithoutCourse);
@@ -1861,6 +2015,7 @@ int main() {
     runGroup("json inspection", testInspectCourse);
     runGroup("import replaces course", testImportReplacesCourse);
     runGroup("export source", testExportSource);
+    runGroup("compact structure", testCompactStructure);
     runGroup("compact import", testCompactImport);
     runGroup("compact import rejects expanded", testCompactImportRejectsExpanded);
     runGroup("compact import failure keeps course", testCompactImportFailureKeepsCourse);

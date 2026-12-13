@@ -62,6 +62,7 @@ void resetHost() {
     host::nvs().beforeWrite = nullptr;
     host::nvs().beforeOperation = nullptr;
     host::nvs().afterU64Read = nullptr;
+    host::nvs().uncertain = false;
     host::nvs().namespacePresent = false;
     host::nvs().writes = 0;
     host::nvs().commits = 0;
@@ -225,7 +226,7 @@ void second_generation_replaces_old() {
           "apply second");
     check(generation == 2, "second generation");
     check(state.active_generation == 2, "active second");
-    check(state.backup_generation == 1 && store.generationExists(1), "old generation reserved");
+    check(!state.backup_generation && !store.generationExists(1), "old generation removed");
     check(LittleFS.exists("/course/g2/meta.json"), "new generation present");
     check(store.validateGeneration(2, 3, error), "new generation validates");
 }
@@ -254,7 +255,7 @@ void draft_is_independent() {
     check(store.applyDraft(2, state, error), "apply draft: " + error);
     check(state.active_generation == 2, "draft published");
     check(state.flags == course_store::kApplied, "published is APPLIED");
-    check(state.backup_generation == 1 && store.generationExists(1), "old active reserved");
+    check(!state.backup_generation && !store.generationExists(1), "old active removed");
 }
 
 void day_atomic_replacement() {
@@ -958,8 +959,8 @@ void compact_apply_states_and_sizes() {
     check(state.active_generation == compact, "active generation not switched");
     check(state.course_length == 14, "course length");
 
-    // The backup must not interfere with the new cache.
-    check(state.backup_generation == expanded && store.generationExists(expanded), "expanded backup");
+    // Retirement must not interfere with the new cache.
+    check(!state.backup_generation && !store.generationExists(expanded), "expanded retired");
     check(store.prepareTemplates(compact, error), "prepare compact: " + error);
     check(store.cachedTemplateGeneration() == compact, "cache generation");
     course::Day day;

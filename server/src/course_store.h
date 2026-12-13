@@ -38,7 +38,7 @@ enum CalendarFlag : std::uint8_t {
 };
 
 struct CalendarState {
-    std::uint32_t backup_generation = 0;
+    std::uint32_t backup_generation = 0;  // legacy v2 only, retired at boot
     std::uint32_t active_generation;
     std::uint32_t draft_generation;
     std::uint32_t activation_date;  // YYYYMMDD, 0 when not activated
@@ -69,6 +69,7 @@ struct CourseMeta {
     // kLayoutTemplates generations may contain day references and a
     // templates.json file.
     std::uint8_t layout;
+    bool arrayDays = false;  // expanded v1: preserve bare arrays on export
 
     CourseMeta();
 };
@@ -113,8 +114,10 @@ public:
 
     // Copies every day of `from` into a brand-new generation and returns its
     // id. Days are copied one at a time, so only one day is held in RAM.
+    enum class DayEdit { None, InsertEmpty, InsertCopy, Remove };
     bool cloneGeneration(std::uint32_t from, std::uint32_t& outGeneration,
-                         std::string& error);
+                         std::string& error, DayEdit edit = DayEdit::None,
+                         std::uint8_t index = 0);
 
     // Allocates an empty generation directory without writing meta.json. The
     // caller fills the days one at a time and publishes meta last with
@@ -128,11 +131,10 @@ public:
     bool generationExists(std::uint32_t generation);
 
     bool validateGeneration(std::uint32_t generation, std::uint8_t expectedLength,
-                            std::string& error);
+                            std::string& error, bool fresh = false);
     bool deleteGeneration(std::uint32_t generation, std::string& error);
 
-    // A published generation is kept as a fallback until the new active day
-    // has actually loaded. The id is recorded here and reclaimed afterwards.
+    // Legacy marker only; its contents never authorize deletion.
     bool setPendingGeneration(std::uint32_t generation, std::string& error);
     bool reclaimPendingGeneration(std::string& error);
 
@@ -140,12 +142,20 @@ public:
     // draft generation cannot be referenced from course_state. It is recorded
     // in its own NVS key instead; nothing executes from it and no calendar is
     // created until the operator applies the draft.
+    bool draftRevision(std::string& revision, std::string& error, bool allowFirstEdit = false);
+    bool writesBlocked() const;
+    bool matchesRevision(const std::string& supplied, bool allowFirstEdit);
+    bool advanceRevision(uint32_t generation, std::string& error);
+    bool bootstrapStatus(std::uint32_t& id, std::string& error);
     std::uint32_t loadBootstrapGeneration();
     bool saveBootstrapGeneration(std::uint32_t generation, std::string& error);
 
     // Repairs interrupted file replacements and removes stale .tmp/.bak files.
     bool recover(std::string& error);
     bool collect(std::string& error);
+private:
+    bool sweep(std::string& error, uint32_t verified);
+public:
     int generationCount();
     bool calendarStatus(CalendarState& state, bool& present, std::string& error);
 
@@ -227,11 +237,13 @@ public:
 
     // Streams templates.json one template per chunk. Independent of the cache;
     // a corrupt or missing file is reported instead of being half-exported.
+    static void releaseExport();
     bool openTemplateExport(std::uint32_t generation, std::string& error);
     bool nextTemplateExportChunk(std::string& chunk, bool& done, std::string& error);
     // Names available in the opened template file (for reference validation).
     bool templateExportNames(std::vector<std::string>& out) const;
 
+    bool lastFireStatus(LastFire& out, bool& present, std::string& error);
     bool loadLastFire(LastFire& out, std::string& error);
     bool saveLastFire(const LastFire& value, std::string& error);
     bool clearLastFire(std::string& error);

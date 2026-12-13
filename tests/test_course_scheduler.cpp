@@ -1,6 +1,7 @@
 // Host tests for the course-mode scheduler integration in schedule.cpp.
 // LittleFS, NVS and audio are replaced by the host fakes; no hardware is used.
 #include "host/Arduino.h"
+#include "../server/src/course_param.h"
 #include "host/LittleFS.h"
 #include "host/Preferences.h"
 #include <ArduinoJson.h>
@@ -549,8 +550,8 @@ static void test_replace_course_different_length() {
     check(course_editor::inspectCourse(json, inspection, err), "validate 20-day JSON");
     check(inspection.length == 20, "validation reports 20 days");
     check(course_editor::importCourse(json, err), "import 20-day course");
-    check(course_editor::applyDraft(err), "apply 20-day course");
-    check(sched_courseApply(), "scheduler republished the draft");
+    check(sched_courseApply(), "scheduler applies 20-day draft once");
+    check(!course_editor::applyDraft(err), "20-day course cannot be republished without draft");
     check(courseMode && !courseRunning, "replaced course is APPLIED, not running");
     check(activeDay == -1, "no active day after the replacement");
     host::clock() = atDate(2026, 11, 23, 4, 0);
@@ -1268,11 +1269,14 @@ static void test_transaction_cuts() {
     check(sched_activateDay(0), "activate");
     const auto original=courseGeneration;
     const auto json=courseJsonV2(3);
+    std::string previousError;
+    check(course_editor::importCourseAuto(courseJsonV2(5),previousError),"confirmed prior draft");
     const auto originalFiles=host::files();
+    const auto originalDirs=host::fs().dirs;
     const auto originalNvs=host::nvs();
     for (unsigned edge=0;edge<2;++edge) {
         for (auto fault : {host::Action::CutBefore,host::Action::CutAfter}) {
-            host::files()=originalFiles;
+            host::fs().dirs=originalDirs; host::files()=originalFiles;
             host::nvs()=originalNvs;
             reboot();
             host::nvs().inject("commit","course_state",fault,edge);
@@ -1284,38 +1288,47 @@ static void test_transaction_cuts() {
             host::nvs().reboot();
             reboot();
             const bool switched=edge==1 && fault==host::Action::CutAfter;
-            check(switched ? (!courseRunning && courseCal.backup_generation==original) :
+            course_editor::Info state;
+            check(course_editor::info(state,why) && state.draftDirty==!switched &&
+                  state.length==(!edge && fault==host::Action::CutBefore ? 5 : 3),"exact draft at NVS cut");
+            check(switched ? (!courseRunning && !courseCal.backup_generation && !courseStore.generationExists(original)) :
                   (courseRunning && courseGeneration==original),"NVS cut preserves consistent state");
         }
     }
-    host::files()=originalFiles;
+    host::fs().dirs=originalDirs; host::files()=originalFiles;
     host::nvs()=originalNvs;
     reboot();
     std::string err;
     using Snapshot=std::pair<std::map<std::string,std::string>,host::NvsModel>;
     std::vector<Snapshot> cuts;
-    host::fs().checkpoint=[&](){ cuts.emplace_back(host::files(),host::nvs()); };
+    std::vector<std::set<std::string>> dirs;
+    host::fs().checkpoint=[&](){ cuts.emplace_back(host::files(),host::nvs()); dirs.push_back(host::fs().dirs); };
     check(course_editor::importCourseAuto(json,err), "import");
-    cuts.emplace_back(host::files(),host::nvs());
+    cuts.emplace_back(host::files(),host::nvs()); dirs.push_back(host::fs().dirs);
     check(course_editor::applyDraft(err), "switch");
     host::fs().checkpoint=nullptr;
-    cuts.emplace_back(host::files(),host::nvs());
+    cuts.emplace_back(host::files(),host::nvs()); dirs.push_back(host::fs().dirs);
     for (auto& cut:cuts) {
+        host::fs().dirs=dirs[&cut-cuts.data()];
         host::files()=cut.first;
         host::nvs()=cut.second;
         host::nvs().reboot();
         reboot();
         check(courseGeneration==original ? courseRunning && courseLength==14 :
-              !courseRunning && courseLength==3 && courseCal.backup_generation==original,
+              !courseRunning && courseLength==3 && !courseCal.backup_generation && !courseStore.generationExists(original),
               "consistent recovery");
-        check(courseStore.validateGeneration(original,14,err), "old course intact");
+        check(courseStore.validateGeneration(courseGeneration,courseLength,err), "committed course intact");
     }
-    for (int i=0;i<100;++i) {
-        if (!course_editor::importCourseAuto(json,err) || !course_editor::applyDraft(err) ||
-            courseStore.generationCount()>2) { check(false,("100 imports: "+err).c_str()); return; }
+    for (int phase=0;phase<2;++phase) for (int i=0;i<1000;++i) {
+        if (!course_editor::importCourseAuto(json,err) || courseStore.generationCount()!=2 ||
+            host::fs().dirs.size()!=3 || host::files().size()!=10 ||
+            (phase && (!course_editor::applyDraft(err) || courseStore.generationCount()!=1 ||
+                       host::fs().dirs.size()!=2 || host::files().size()!=5))) {
+            check(false,("slot stress: "+err).c_str()); return;
+        }
         host::nvs().trace.clear();
     }
-    check(courseStore.generationCount()==2,"active and backup");
+    check(courseStore.generationCount()==1,"only active");
 }
 
 static void test_boundary_faults() {
@@ -1350,6 +1363,192 @@ static void test_boundary_faults() {
     host::clock()=atDate(2026,11,24,4,0);
     sched_check();
     check(!deferred.active,"D09 refused not queued");
+}
+
+static void test_storage_interleaving() {
+    freshEnvironment();
+    host::clock()=atDate(2028,3,1);
+    check(applyCourse(makeCourse(2)),"export seed");
+    sched_setup();
+    check(sched_activateDay(0),"seed activation");
+    host::clock()=atDate(2028,3,1,4);
+    sched_check();
+    host::nvs().inject("get","last_fire",host::Action::ErrorBefore);
+    reboot(); sched_check();
+    check(courseSuspended && !audioCalls,"unknown watermark cannot replay");
+    check(sched_activateDay(0),"restore watermark on activate");
+    sched_check();
+    check(!audioCalls,"no replay through activation");
+    host::nvs().reboot(); reboot();
+    std::string err,chunk;
+    bool done=false;
+    check(course_editor::beginExport(course_editor::kExportActive,err) &&
+          course_editor::nextExportChunk(chunk,done,err),"export opened");
+    check(course_editor::importCourseAuto(courseJsonV2(3),err),"overlap import");
+    check(course_editor::nextExportChunk(chunk,done,err) && !done,"export survives independent draft");
+    check(sched_courseApply(),"switch active");
+    check(!course_editor::nextExportChunk(chunk,done,err) && !done,"stale stream cannot mix slots");
+    check(course_editor::importCourseAuto(courseJsonV2(4),err),"new draft");
+    course_store::CalendarState cal;
+    check(readCalendar(cal) && !courseStore.applyDraft(courseGeneration,cal,err),"reject active instead of draft");
+    std::string tab1,tab2,updated;
+    check(courseStore.draftRevision(tab1,err),"first tab revision");
+    const auto path="/course/g"+std::to_string(cal.draft_generation)+"/meta.json";
+    const auto saved=host::files().at(path);
+    host::files().erase(path);
+    String status;
+    check(sched_courseInfoJSON(status) && std::string(status.c_str()).find("\"draft_error\":true")!=std::string::npos,"active UI survives missing draft");
+    host::files()[path]=saved;
+    check(course_editor::importCourseAuto(courseJsonV2(5),err) && courseStore.draftRevision(tab2,err) && tab1!=tab2,"two tabs");
+    check(!courseStore.matchesRevision(tab1,false) && courseStore.matchesRevision(tab2,false),"stale discard refused");
+    check(!courseStore.matchesRevision(tab1,true) && courseStore.matchesRevision(tab2,true),"stale import refused");
+    check(course_editor::clearDay(0,err) && courseStore.draftRevision(updated,err) && updated!=tab2,"same physical directory changed revision");
+    host::nvs().reboot(); reboot();
+    check(courseStore.draftRevision(tab2,err) && updated==tab2 && !courseRunning,"durable draft revision");
+    check(sched_courseApply() && !courseStore.draftRevision(tab2,err),"no replay after apply");
+    check(!courseStore.matchesRevision(updated,true),"old edit token invalid after apply");
+    check(sched_activateDay(1) && !sched_courseApply() && courseRunning && activeDay==1,"no Apply on running ACTIVE");
+}
+
+static void test_review_recovery() {
+    std::string err;
+    freshEnvironment();
+    host::clock()=atDate(2028,2,1);
+    check(applyCourse(makeCourse(3)),"pending seed");
+    sched_setup();
+    check(sched_activateDay(0) && course_editor::importCourseAuto(courseJsonV2(2),err),"pending setup");
+    gDeferCallback=true;
+    host::clock()=atDate(2028,2,1,4);
+    sched_check();
+    check(gRelayPendingTag && deferred.active,"pending armed");
+    bool cancelled=false;
+    host::nvs().beforeOperation=[&](const std::string& op,const std::string& key){
+        if (op=="set" && key=="course_state") cancelled=!gRelayPendingTag && !deferred.active;
+    };
+    check(sched_courseApply() && cancelled,"old pending tag cancelled before commit");
+    host::nvs().beforeOperation=nullptr;
+    for (bool published : {false,true}) {
+        freshEnvironment();
+        if (published) check(applyCourse(makeCourse(2)),"seed");
+        host::nvs().inject("set",published?"course_state":"crs_boot",host::Action::VisibleAfterReboot);
+        check(!course_editor::importCourseAuto(courseJsonV2(3),err) && !host::nvs().fault.armed,"set failed but flash changed");
+        check(!courseStore.collect(err),"no cleanup on uncertain set");
+        host::nvs().reboot(); reboot();
+        course_editor::Info info;
+        check(course_editor::info(info,err) && info.draftDirty && info.length==3,"keep hidden durable candidate");
+    }
+    for (bool meta : {false,true}) {
+        freshEnvironment();
+        check(course_editor::importCourseAuto(courseJsonV2(3),err),"bootstrap seed");
+        const std::string base=meta?"/course/g1/meta":"/course/g1/d00";
+        const auto original=host::files().at(base+".json");
+        bool cut=false;
+        host::fs().checkpoint=[&](){if (host::files().count(base+".bak")) throw host::PowerCut();};
+        try {
+            if (meta) course_editor::renameCourse("New",err);
+            else course_editor::clearDay(0,err);
+        } catch (const host::PowerCut&) { cut=true; }
+        host::fs().checkpoint=nullptr;
+        host::nvs().reboot(); reboot();
+        check(cut && !courseMode && !courseRunning && host::files()[base+".json"]==original,"restore bootstrap file at boot");
+    }
+    freshEnvironment();
+    check(applyCourse(makeCourse(2)),"legacy seed");
+    uint32_t id;
+    check(courseStore.cloneGeneration(1,id,err),"legacy clone");
+    host::nvs().visible.erase("gong/crs_seq"); host::nvs().durable.erase("gong/crs_seq");
+    host::files().erase("/course/g2/owner");
+    host::files()["/course/owner.tmp"]="user";
+    host::fs().checkpoint=[](){throw host::PowerCut();};
+    try { reboot(); } catch (const host::PowerCut&) {}
+    host::fs().checkpoint=nullptr;
+    reboot();
+    check(host::files()["/course/owner.tmp"]=="user","preserve foreign root file");
+    check(course_editor::importCourseAuto(courseJsonV2(3),err) && host::files()["/course/owner.tmp"]=="user","no tmp collision on import");
+    freshEnvironment();
+    check(applyCourse(makeCourse(2)) && courseStore.cloneGeneration(1,id,err),"second legacy clone");
+    host::files().erase("/course/g2/owner");
+    host::fs().checkpoint=[](){throw host::PowerCut();};
+    try { reboot(); } catch (const host::PowerCut&) {}
+    host::fs().checkpoint=nullptr;
+    reboot();
+    check(!host::fs().dirs.count("/course/g2"),"legacy cleanup resumes after first write");
+}
+
+static void test_slot_migration() {
+    for (int n : {31,32,33,100}) {
+        freshEnvironment();
+        host::clock()=atDate(2028,2,28);
+        check(applyCourse(makeCourse(14)),"migration seed");
+        sched_setup();
+        check(sched_activateDay(6),"migration binding");
+        host::clock()=atDate(2028,2,29,4);
+        sched_check();
+        check(audioCalls==1 && activeDay==7,"migration last gong");
+        std::string err;
+        check(course_editor::importCourseAuto(courseJsonV2(3),err),"migration draft");
+        course_store::CalendarState cal;
+        check(readCalendar(cal),"migration calendar");
+        for (int i=0;i<n;++i) {
+            uint32_t id;
+            if (!courseStore.cloneGeneration(cal.draft_generation,id,err)) { check(false,"legacy clone"); return; }
+            if (!i) cal.backup_generation=id;
+            if (i%2) host::files().erase("/course/g"+std::to_string(id)+"/owner");
+        }
+        check(courseStore.saveCalendar(cal,err),"legacy v2");
+        check(courseStore.generationCount()==n+2,"all old directories visible");
+        LittleFS.mkdir("/course/g901");
+        LittleFS.mkdir("/course/g902");
+        host::files()["/course/g902/user.txt"]="untouched";
+        host::files()["/course/pending_gen"]="1\n";
+        for (int i=0;i<2;++i) {
+            bool cut=false;
+            host::fs().checkpoint=[&](){ throw host::PowerCut(); };
+            try { reboot(); } catch (const host::PowerCut&) { cut=true; }
+            host::fs().checkpoint=nullptr;
+            check(cut,"cut inside migration cleanup");
+            host::nvs().reboot();
+        }
+        reboot(); sched_check();
+        check(courseRunning && activeDay==7 && courseCal.day_index==6 && courseCal.activation_date==20280228 &&
+              courseLastFireValid && !audioCalls && !courseCal.backup_generation,"binding and watermark survive migration");
+        check(host::fs().dirs.size()==4 && host::files().at("/course/g902/user.txt")=="untouched" &&
+              !host::files().count("/course/pending_gen") && courseStore.validateGeneration(cal.draft_generation,3,err),"only active, draft and unrelated data");
+        check(!courseStore.deleteGeneration(courseGeneration,err) && !courseStore.deleteGeneration(cal.draft_generation,err),"protected slots");
+        host::fs().removeErrorPath="/course/g1/d00.json";
+        check(sched_courseApply() && !courseRunning && courseStore.generationExists(1),"cleanup failure after commit");
+        host::fs().removeErrorPath.clear();
+        host::fs().failRmdir="/course/g1";
+        reboot();
+        check(host::fs().dirs.count("/course/g1"),"empty directory after rmdir fault");
+        host::fs().failRmdir.clear();
+        reboot();
+        check(!host::fs().dirs.count("/course/g1") && courseGeneration==cal.draft_generation,"retry collection");
+    }
+}
+
+static void test_special_cycle() {
+    freshEnvironment();
+    auto c=makeTemplateCourse(15,1,4);
+    const char* names[]={"00","01","06","14"};
+    for (int i=0;i<4;++i) {
+        auto& ev=c.templates[names[i]]=c.templates.at("t"+std::to_string(i));
+        ev[0].volume=30; ev[0].loop=1; ev[0].description=names[i];
+        c.templates.erase("t"+std::to_string(i));
+    }
+    for (int i=0;i<15;++i) c.days[i].templateName=names[i==0?0:i==6?2:i==14?3:1];
+    const auto start=atDate(2027,12,20,0);
+    host::clock()=start;
+    check(applyCompact(c),"four templates");
+    sched_setup();
+    check(sched_activateDay(0),"15 days");
+    for (unsigned i=0;i<=45;++i) {
+        host::clock()=start+86400*i+5*3600;
+        host::ticks()+=86400000;
+        sched_check(); sched_check();
+        check(activeDay==int(i%15) && entries[0].description==c.days[i%15].templateName.c_str() &&
+              audioCalls==i+1,"special day and one trigger");
+    }
 }
 
 static void test_full_cycle() {
@@ -1429,6 +1628,122 @@ static void test_review_guardrails() {
     check(sched_courseApply() && !sched_isRunning(),"repaired course published but not activated");
 }
 
+static void test_apply_readback_guard() {
+    freshEnvironment();
+    host::clock()=atDate(2026,11,22,3,0);
+    check(applyCourse(makeCourse(3)),"readback seed");
+    sched_setup();
+    check(sched_activateDay(0),"readback activate");
+    const auto old=courseGeneration;
+    check(sched_courseDraftClearDay(0),"replacement with empty day");
+    bool armed=false;
+    host::nvs().beforeOperation=[&](const std::string& op,const std::string& key) {
+        if (!armed && op=="commit" && key=="course_state") {
+            armed=true;
+            host::nvs().inject("get","course_state",host::Action::ErrorBefore);
+        }
+    };
+    check(!sched_courseApply() && armed && !host::nvs().fault.armed && courseSuspended,"calendar readback failure");
+    host::nvs().beforeOperation=nullptr;
+    course_store::CalendarState persisted;
+    check(readCalendar(persisted) && persisted.active_generation!=old,"replacement durable");
+    const auto filesBefore=host::files();
+    check(!sched_editInDay(0,1,6,0,String("wrong"),1,1,true,10),"no stale PUT");
+    check(!sched_addToDay(0,7,0,String("wrong"),1,1,10),"no stale POST");
+    check(!sched_delFromDay(0,1) && filesBefore==host::files(),"no stale DELETE or file changes");
+    check(!sched_courseRename(String("changed")),"failed publication blocks new edits");
+    check(!sched_activateDay(0) && !courseRunning,"never play old generation under new calendar");
+    check(!courseReloadCalendar() && courseCal.active_generation==old,"draft refresh cannot replace execution identity");
+    host::nvs().reboot(); reboot();
+    check(!courseRunning && courseGeneration==persisted.active_generation && sched_activateDay(0) && count==0,"new course on reboot");
+}
+
+static void test_first_import_gc() {
+    freshEnvironment();
+    host::files()["/day00.conf"]="[]";
+    std::string err;
+    for (int i=0;i<3;++i) {
+        host::nvs().inject("commit","crs_boot",host::Action::CutBefore);
+        // The public import wrapper converts exceptions to failure. Confirm
+        // we hit the cut, then discard the volatile NVS view immediately.
+        check(!course_editor::importCourseAuto(courseJsonV2(3),err) && !host::nvs().fault.armed &&
+              courseStore.generationCount()==1,"bootstrap interrupted with owner");
+        host::nvs().reboot(); reboot();
+        check(courseStore.generationCount()==0 && host::files().at("/day00.conf")=="[]","bootstrap orphan reclaimed");
+    }
+    check(course_editor::importCourseAuto(courseJsonV2(3),err),"confirmed bootstrap");
+    host::nvs().reboot(); reboot();
+    course_editor::Info info;
+    check(courseStore.generationCount()==1 && course_editor::info(info,err) && info.draftDirty && !info.hasCourse,"confirmed bootstrap protected");
+    host::files()["/course/g"+std::to_string(info.draftGeneration)+"/meta.json"]="bad crc";
+    String status;
+    check(sched_courseInfoJSON(status) && std::string(status.c_str()).find("\"revision\":")!=std::string::npos &&
+          std::string(status.c_str()).find("\"draft_error\":true")!=std::string::npos,"damaged bootstrap can be replaced with revision");
+}
+
+static void test_course_param() {
+    uint32_t value=11;
+    for (const char* input : {"", "abc", "1abc", " 0", "-1", "+1", "4294967296", "00000000000"})
+        check(!course_http::decimal(input,strlen(input),value) && value==11,"reject malformed index or ID");
+    check(course_http::decimal("00",2,value) && value==0,"explicit day zero");
+    check(course_http::decimal("4294967295",10,value) && value==UINT32_MAX,"maximum ID");
+}
+
+static void test_corrupt_watermark() {
+    for (bool restart : {false,true}) {
+        freshEnvironment();
+        host::clock()=atDate(2026,11,22,4,0);
+        check(applyCourse(makeCourse(2)),"watermark seed");
+        sched_setup();
+        check(sched_activateDay(0),"start first course");
+        sched_check();
+        auto& nvs=host::nvs();
+        auto& raw=nvs.durable.at("gong/last_fire").text;
+        raw.back()=raw.back()=='0'?'1':'0';
+        nvs.reboot(); reboot();
+        check(courseSuspended && !sched_courseRetry() && !sched_activateDay(0),"corrupt bound watermark blocks replay");
+        std::string err;
+        check(course_editor::importCourseAuto(courseJsonV2(3),err) && sched_courseApply(),"replace damaged course");
+        if (restart) { nvs.reboot(); reboot(); }
+        check(!courseRunning && nvs.durable.count("gong/last_fire"),"no implicit activation or erasure");
+        nvs.inject("erase","last_fire",host::Action::ErrorBefore);
+        check(!sched_activateDay(1) && !nvs.fault.armed && !courseRunning,"repair failure stays stopped");
+        check(sched_activateDay(1) && courseRunning && !nvs.durable.count("gong/last_fire"),"first explicit binding repairs bad CRC");
+    }
+}
+
+static void test_retry_guards() {
+    freshEnvironment();
+    host::clock()=atDate(2026,11,22,3,0);
+    check(applyCourse(makeCourse(3)),"retry seed");
+    sched_setup();
+    check(sched_activateDay(0),"retry activate");
+    audioPlaying=true;
+    check(sched_edit(1,5,0,String("new"),1,1,true,10) && schedPendingSave,"unsaved day");
+    check(!sched_courseRename(String("clone")) && courseStore.generationCount()==1,"no stale clone");
+    audioPlaying=false;
+    sched_check();
+    check(!schedPendingSave && sched_courseRename(String("fresh")),"clone after flush");
+    host::nvs().inject("set","course_state",host::Action::VisibleAfterReboot);
+    check(!sched_courseApply() && courseSuspended && !host::nvs().fault.armed,"uncertain publication");
+    check(!sched_courseRetry() && !sched_isRunning(),"retry cannot bypass ambiguous NVS");
+    host::nvs().reboot(); reboot();
+    check(!sched_isRunning() && courseGeneration!=1,"reboot chooses durable APPLIED");
+
+    freshEnvironment();
+    host::clock()=atDate(2026,11,22,3,0);
+    check(applyCourse(makeCourse(3)),"watermark seed");
+    sched_setup();
+    check(sched_activateDay(0),"watermark activate");
+    commitFire(180,1,true,courseGeneration,0,20261122,host::clock());
+    host::clock()=atDate(2026,11,22,4,0);
+    host::nvs().inject("set","last_fire",host::Action::ErrorBefore);
+    commitFire(240,2,true,courseGeneration,0,20261122,host::clock());
+    check(!host::nvs().fault.armed && courseLastFire.minute==240,"RAM newer than NVS");
+    courseSuspend("test");
+    check(sched_courseRetry() && courseLastFire.minute==240,"retry preserves fresh RAM watermark");
+}
+
 static void test_calendar_race() {
     freshEnvironment();
     host::clock() = atDate(2026, 11, 22, 3, 0);
@@ -1454,6 +1769,15 @@ int main() {
         {"review_guardrails", test_review_guardrails},
         {"recovery_anchor", test_recovery_anchor},
         {"calendar_race", test_calendar_race},
+        {"storage_interleaving", test_storage_interleaving},
+        {"apply_readback_guard", test_apply_readback_guard},
+        {"first_import_gc", test_first_import_gc},
+        {"course_param", test_course_param},
+        {"corrupt_watermark", test_corrupt_watermark},
+        {"retry_guards", test_retry_guards},
+        {"review_recovery", test_review_recovery},
+        {"slot_migration", test_slot_migration},
+        {"special_cycle", test_special_cycle},
         {"full_cycle", test_full_cycle},
         {"boundary_faults", test_boundary_faults},
         {"transaction_cuts", test_transaction_cuts},

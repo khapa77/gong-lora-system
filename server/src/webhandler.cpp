@@ -5,6 +5,7 @@
 #include <esp_timer.h>
 #include "rtchandler.h"
 #include "course_store.h"
+#include "course_param.h"
 #include <new>
 #include "config.h"
 #include "sysstate.h"
@@ -26,7 +27,22 @@
 #include <esp_system.h>
 #include <lwip/sockets.h>
 
-static WebServer server(80);
+// Arduino-ESP32 WebServer::arg returns String by value. Parsing.cpp appends
+// plain last. Transfer its buffer once, instead of copying and retaining it
+// in _currentArgs until the next request. Reject truncated bodies.
+class GongServer : public WebServer {
+public:
+    GongServer() : WebServer(80) {}
+    String takeBody() {
+        if (!_currentArgs || !_currentArgCount) return String();
+        auto& body = _currentArgs[_currentArgCount-1];
+        if (body.key != "plain") return String();
+        String data = std::move(body.value);
+        if (_clientContentLength <= 0 || data.length() != size_t(_clientContentLength)) return String();
+        return data;
+    }
+};
+static GongServer server;
 
 // The UI is compiled INTO the firmware (platformio.ini: board_build.embed_files).
 // It used to live on LittleFS, so every UI change needed `uploadfs` — which
@@ -70,7 +86,7 @@ static void sendErr(const char* msg) {
 
 // -------------------------------------------------------
 // Course import memory guard. The device has no PSRAM, so the HTTP body is the
-// dominant allocation (WebServer keeps it, arg() hands back one copy) and the
+// dominant allocation (moved from the WebServer request arguments) and the
 // bounded importer adds one day at a time. Refusing early with a JSON error is
 // always better than letting operator new() throw and hit abort().
 // -------------------------------------------------------
@@ -95,22 +111,15 @@ static void logHeap(const char* stage, const HeapSnapshot& before,
               (unsigned)uxTaskGetStackHighWaterMark(nullptr));
 }
 
-// Largest accepted course JSON. The bounded importer keeps one day in RAM, but
-// the body itself is still a String (twice), so this is a policy limit too.
+// HTTP transport still buffers the input before dispatch. Keep the existing
+// conservative free-heap and contiguous-block admission checks.
 static const size_t COURSE_JSON_MAX_BYTES = 49152;
-
-// Two body copies (WebServer storage + arg()) plus the bounded working set.
-// Measured on the host after stage E: validating a 47-day / 256-event course
-// peaks at 8-10 KB and importing it (two body copies included) stays around
-// 8 KB above the body, so 24 KB of headroom is generous. This is a real
-// allocation check, not a percentage of static RAM: it refuses only files that
-// cannot fit, and returns a JSON error instead of aborting.
 static bool courseMemoryOk(size_t bodyLength, const char* what) {
     const HeapSnapshot now = heapSnapshot();
     const size_t need = bodyLength * 2 + 24 * 1024;
     if (now.freeHeap < need || now.largestBlock < bodyLength + 8 * 1024) {
         char msg[112];
-        snprintf(msg, sizeof(msg), "not enough memory to %s this file (%u bytes free, %u largest)",
+        snprintf(msg, sizeof(msg), "Мало памяти: %s (%u байт, блок %u)",
                  what, (unsigned)now.freeHeap, (unsigned)now.largestBlock);
         sendErr(msg);
         return false;
@@ -374,7 +383,7 @@ static void flushResponse() {
     respBody = String();
 }
 
-static uint32_t draftRevision;
+static bool storageChanged = true;
 static void dispatch(void (*fn)(), uint8_t flags) {
     respCode = 0;
     respPage = nullptr;
@@ -383,10 +392,7 @@ static void dispatch(void (*fn)(), uint8_t flags) {
     // only ever touched from this (loopTask) side.
     if ((flags & R_AUTH) && !checkAuth())   { flushResponse(); return; }
     if ((flags & R_CSRF) && !checkOrigin()) { flushResponse(); return; }
-    // Single HTTP writer. Invalidate even on an uncertain write, including
-    // in-place draft edits. Old clients without a revision remain supported.
-    if ((flags & R_CSRF) && server.uri().startsWith("/api/course/") &&
-        server.uri() != "/api/course/apply") draftRevision = esp_random() | 1u;
+    if ((flags & R_CSRF) && server.uri().startsWith("/api/course/")) storageChanged = true;
     if (flags & R_STREAM) {
         // A partial download must not appear complete on allocation failure.
         try { fn(); } catch (...) { server.client().stop(); }
@@ -424,7 +430,7 @@ static void truncUtf8(String& s, size_t maxBytes) {
 // "too large", not a silent NoMemory.
 static bool parseBody(DynamicJsonDocument& doc, size_t maxLen = 2048) {
     const String& body = server.arg("plain");
-    if (body.length() > maxLen) { sendErr("request too large"); return false; }
+    if (body.length() > maxLen) { sendErr("Превышен размер запроса"); return false; }
     if (deserializeJson(doc, body)) { sendErr("bad json"); return false; }
     return true;
 }
@@ -611,18 +617,28 @@ static void handleDiagnostics() {
     if (part) root["app"] = part->size;
     if (imageBytes) root["image"] = imageBytes;
     // Only loopTask updates the snapshot. Never walk directories on light polls.
-    static uint32_t sampled, total, used, active;
+    static uint32_t sampled, total, used, active, draft;
     static int generations = -1;
-    static String title;
+    static bool known;
+    static String title, draftTitle;
     const uint32_t id = root["active"] | 0u;
     root["mounted"] = sys_fsOk();
-    if (sys_fsOk() && idle && server.hasArg("storage") &&
+    if (storageChanged) sampled = 0;
+    if (sys_fsOk() && idle && (server.hasArg("storage") || !sampled) &&
         (!sampled || millis()-sampled >= 15000)) {
         course_store::CourseStore store;
         course_store::CourseMeta meta;
         std::string error;
         title = id && store.loadMeta(id,meta,error) ? meta.name.c_str() : "";
         active = id;
+        course_store::CalendarState cal;
+        bool present;
+        draft = 0;
+        known = store.calendarStatus(cal,present,error) && cal.active_generation == id;
+        if (known && !present) known = store.bootstrapStatus(draft,error);
+        if (known && present && cal.draft_generation != id) draft = cal.draft_generation;
+        draftTitle = known && draft && store.loadMeta(draft,meta,error) ? meta.name.c_str() : "";
+        storageChanged = false;
         total = LittleFS.totalBytes();
         used = LittleFS.usedBytes();
         generations = store.generationCount();
@@ -632,7 +648,11 @@ static void handleDiagnostics() {
         root["age"] = (millis()-sampled)/1000;
         if (active==id && title.length()) root["course"] = title;
         if (total && used<=total) { root["fs"] = total; root["used"] = used; }
-        if (generations>=0) root["generations"] = generations;
+        if (known && active==id) {
+            root["draft"] = draft;
+            if (draftTitle.length()) root["draftName"] = draftTitle;
+            if (generations>=0) root["cleanup"] = generations > int(!!active)+int(!!draft);
+        }
     }
     String body;
     if (!root || doc.overflowed() || !body.reserve(measureJson(doc)+1)) {
@@ -694,15 +714,47 @@ static String daysJSON() {
 
 static void handleDaysStatus() { sendJSON(200, daysJSON()); }
 
+static bool courseDayParam(int& day, const char* key = "i") {
+    const String raw = server.arg(key);
+    uint32_t value;
+    if (raw.length() > 3 || !course_http::decimal(raw.c_str(),raw.length(),value) || value > 255) {
+        sendErr("Недопустимый день");
+        return false;
+    }
+    day = static_cast<int>(value);
+    return true;
+}
+
+static bool entryIdParam(uint32_t& id) {
+    const String raw = server.arg("id");
+    if (course_http::decimal(raw.c_str(),raw.length(),id) && id) return true;
+    sendErr("Недопустимый номер события");
+    return false;
+}
+
 static void handleDayGet() {
-    int n = server.arg("n").toInt();
-    if (n < 0 || n >= sched_dayCount()) { sendErr("invalid day"); return; }
+    int n;
+    if (!courseDayParam(n,"n")) return;
+    if (n < 0 || n >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     sendJSON(200, sched_dayJSON((uint8_t)n));
 }
 
+// Both activation routes run under sys_lock. A legacy day needs no course id.
+static bool matchesActive() {
+    if (!sched_courseEnabled()) return true;
+    course_store::CalendarState state;
+    std::string error;
+    if (server.hasArg("active") && course_store::CourseStore().loadCalendar(state,error) &&
+        state.active_generation && server.arg("active") == String(state.active_generation)) return true;
+    sendJSON(409, "{\"ok\":false,\"err\":\"Курс изменён. Обновите страницу.\"}");
+    return false;
+}
+
 static void handleDayActivate() {
-    int n = server.arg("n").toInt();
-    if (n < 0 || n >= sched_dayCount()) { sendErr("invalid day"); return; }
+    if (!matchesActive()) return;
+    int n;
+    if (!courseDayParam(n,"n")) return;
+    if (n < 0 || n >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     if (sched_activateDay((uint8_t)n)) sendOK();
     else sendErr("day file missing or unreadable");
 }
@@ -722,8 +774,10 @@ static void handleTracksGet() { sendJSON(200, mp3_listTracksJSON()); }
 // transparently edit the live schedule (see sched_addToDay & co).
 // -------------------------------------------------------
 static void handleDayEntryPOST() {
-    int day = server.arg("day").toInt();
-    if (day < 0 || day >= sched_dayCount()) { sendErr("invalid day"); return; }
+    if (!matchesActive()) return;
+    int day;
+    if (!courseDayParam(day,"day")) return;
+    if (day < 0 || day >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     EntryArgs e;
     if (!parseEntry(e)) return;
     if (sched_addToDay((uint8_t)day, e.hour, e.min, e.desc, e.track, e.loop, e.vol)) sendOK();
@@ -731,10 +785,12 @@ static void handleDayEntryPOST() {
 }
 
 static void handleDayEntryPUT() {
-    int      day = server.arg("day").toInt();
-    uint32_t id  = server.arg("id").toInt();
-    if (day < 0 || day >= sched_dayCount()) { sendErr("invalid day"); return; }
-    if (!id) { sendErr("missing id"); return; }
+    if (!matchesActive()) return;
+    int day;
+    if (!courseDayParam(day,"day")) return;
+    uint32_t id;
+    if (!entryIdParam(id)) return;
+    if (day < 0 || day >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     EntryArgs e;
     if (!parseEntry(e)) return;
     if (sched_editInDay((uint8_t)day, id, e.hour, e.min, e.desc, e.track, e.loop, e.en, e.vol)) sendOK();
@@ -742,10 +798,12 @@ static void handleDayEntryPUT() {
 }
 
 static void handleDayEntryDELETE() {
-    int      day = server.arg("day").toInt();
-    uint32_t id  = server.arg("id").toInt();
-    if (day < 0 || day >= sched_dayCount()) { sendErr("invalid day"); return; }
-    if (!id) { sendErr("missing id"); return; }
+    if (!matchesActive()) return;
+    int day;
+    if (!courseDayParam(day,"day")) return;
+    uint32_t id;
+    if (!entryIdParam(id)) return;
+    if (day < 0 || day >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     if (sched_delFromDay((uint8_t)day, id)) sendOK();
     else sendErr("not found or day file unreadable");
 }
@@ -768,12 +826,12 @@ static void handleCourseDayPUT() {
     // 32 entries with 96-byte descriptions are ~5 KB of JSON.
     const size_t maxLen = 6144;
     const size_t len = server.arg("plain").length();
-    if (len > maxLen) { sendErr("request too large"); return; }
+    if (len > maxLen) { sendErr("Превышен размер запроса"); return; }
     DynamicJsonDocument doc(2048 + 2 * len);
     if (!parseBody(doc, maxLen)) return;
     if (!doc["day"].is<int>()) { sendErr("day is required"); return; }
     int day = doc["day"];
-    if (day < 0 || day >= sched_dayCount()) { sendErr("invalid day"); return; }
+    if (day < 0 || day >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     String err;
     if (!sched_stageDay((uint8_t)day, doc["entries"].as<JsonArrayConst>(), err)) {
         char pre[16];
@@ -794,20 +852,6 @@ static void handleCourseCommit() {
 // /api/course — draft course editor (stage 5). Structural edits happen on the
 // draft generation only; the active course stays untouched until Apply.
 // -------------------------------------------------------
-// Strict day index: "12abc" or a missing parameter must never fall back to 0.
-static bool courseDayParam(int& day) {
-    if (!server.hasArg("i")) { sendErr("missing day index"); return false; }
-    const String raw = server.arg("i");
-    if (raw.length() == 0 || raw.length() > 3) { sendErr("invalid day index"); return false; }
-    for (size_t i = 0; i < raw.length(); ++i) {
-        if (raw[i] < '0' || raw[i] > '9') { sendErr("invalid day index"); return false; }
-    }
-    const long value = raw.toInt();
-    if (value < 0 || value > 255) { sendErr("invalid day index"); return false; }
-    day = static_cast<int>(value);
-    return true;
-}
-
 static void handleCourseMeta() {
     String json;
     if (!sched_courseInfoJSON(json)) { sendErr(sched_courseError().c_str()); return; }
@@ -825,12 +869,22 @@ static void handleCourseDraftDayGET() {
     sendJSON(200, json);
 }
 
+// Serialized WebServer: compare immediately before the mutation, without
+// holding the control mutex over the potentially long LittleFS operation.
+static bool matchesDraft(bool allowFirstEdit) {
+    if (server.hasArg("revision") && course_store::CourseStore().matchesRevision(
+            server.arg("revision").c_str(),allowFirstEdit)) return true;
+    sendJSON(409, "{\"ok\":false,\"err\":\"Черновик изменён. Обновите страницу.\"}");
+    return false;
+}
+
 static void handleCourseDraftDayPUT() {
+    if (!matchesDraft(true)) return;
     int day = 0;
     if (!courseDayParam(day)) return;
     const String& body = server.arg("plain");
-    if (body.length() == 0) { sendErr("empty body"); return; }
-    if (body.length() > 8192) { sendErr("request too large"); return; }
+    if (body.length() == 0) { sendErr("Нет данных в запросе"); return; }
+    if (body.length() > 8192) { sendErr("Превышен размер запроса"); return; }
     if (!sched_courseDraftSaveDay(static_cast<uint8_t>(day), body)) {
         sendErr(sched_courseError().c_str());
         return;
@@ -839,6 +893,7 @@ static void handleCourseDraftDayPUT() {
 }
 
 static void handleCourseDraftDayDELETE() {
+    if (!matchesDraft(true)) return;
     int day = 0;
     if (!courseDayParam(day)) return;
     if (!sched_courseDeleteDay(static_cast<uint8_t>(day))) {
@@ -849,6 +904,7 @@ static void handleCourseDraftDayDELETE() {
 }
 
 static void handleCourseInsert() {
+    if (!matchesDraft(true)) return;
     int day = 0;
     if (!courseDayParam(day)) return;
     // "empty" is the spec's name for an insert without events; "before" is the
@@ -876,6 +932,7 @@ static void handleCourseInsert() {
 }
 
 static void handleCourseClear() {
+    if (!matchesDraft(true)) return;
     int day = 0;
     if (!courseDayParam(day)) return;
     if (!sched_courseDraftClearDay(static_cast<uint8_t>(day))) {
@@ -886,6 +943,7 @@ static void handleCourseClear() {
 }
 
 static void handleCoursePreset() {
+    if (!matchesDraft(true)) return;
     if (!server.hasArg("days")) { sendErr("missing days"); return; }
     const String raw = server.arg("days");
     if (raw.length() == 0 || raw.length() > 2) { sendErr("invalid days"); return; }
@@ -902,6 +960,7 @@ static void handleCoursePreset() {
 }
 
 static void handleCourseRename() {
+    if (!matchesDraft(true)) return;
     DynamicJsonDocument doc(256);
     if (!parseBody(doc)) return;
     const char* name = doc["name"] | "";
@@ -915,21 +974,19 @@ static void handleCourseRename() {
 // that a bad_alloc from any std::string/vector ends as a JSON error instead of
 // std::terminate()/abort().
 static void handleCourseApply() {
-    if (server.hasArg("revision") && (!draftRevision || server.arg("revision") != String(draftRevision))) {
-        sendJSON(409, "{\"ok\":false,\"err\":\"Черновик изменён. Повторите импорт.\"}");
-        return;
-    }
-    draftRevision = 0;
+    if (!matchesDraft(false)) return;
+    // WebServer serializes handlers, so no draft writer can enter between
+    // the durable revision comparison and Apply. No anonymous Apply.
     const HeapSnapshot before = heapSnapshot();
     bool ok = false;
     try {
         ok = sched_courseApply();
     } catch (const std::bad_alloc&) {
         logHeap("apply failed", before, heapSnapshot());
-        sendErr("not enough memory to publish this course");
+        sendErr("Мало памяти для публикации");
         return;
     } catch (...) {
-        sendErr("publish failed");
+        sendErr("Не удалось опубликовать курс");
         return;
     }
     logHeap("apply", before, heapSnapshot());
@@ -938,6 +995,7 @@ static void handleCourseApply() {
 }
 
 static void handleCourseDiscard() {
+    if (!matchesDraft(false)) return;
     if (!sched_courseDiscardDraft()) { sendErr(sched_courseError().c_str()); return; }
     sendOK();
 }
@@ -947,16 +1005,18 @@ static void handleCourseActivate() {
     if (!courseDayParam(day)) return;
     // Before the first Apply there is no course: activating here would fall
     // through to the legacy day files, which is not what the editor offers.
-    if (!sched_courseEnabled()) { sendErr("apply the draft first"); return; }
-    if (day >= sched_dayCount()) { sendErr("invalid day"); return; }
+    if (!sched_courseEnabled()) { sendErr("Сначала опубликуйте курс"); return; }
+    if (!matchesActive()) return;
+    if (day >= sched_dayCount()) { sendErr("Недопустимый день"); return; }
     if (sched_activateDay(static_cast<uint8_t>(day))) sendOK();
-    else sendErr("activation failed");
+    else sendErr("Не удалось активировать день");
 }
 
 static void handleCourseImport() {
-    const String& body = server.arg("plain");
-    if (body.length() == 0) { sendErr("empty body"); return; }
-    if (body.length() > COURSE_JSON_MAX_BYTES) { sendErr("request too large"); return; }
+    if (!matchesDraft(true)) return;
+    String body = server.takeBody();
+    if (body.length() == 0) { sendErr("Нет данных в запросе"); return; }
+    if (body.length() > COURSE_JSON_MAX_BYTES) { sendErr("Превышен размер запроса"); return; }
     if (!courseMemoryOk(body.length(), "import")) return;
     const HeapSnapshot before = heapSnapshot();
     bool ok = false;
@@ -965,24 +1025,28 @@ static void handleCourseImport() {
         // no std::string copy of the whole document is made.
         ok = sched_courseImport(body);
     } catch (const std::bad_alloc&) {
-        logHeap("import failed", before, heapSnapshot());
-        sendErr("not enough memory to import this file");
+        logHeap("Ошибка импорта", before, heapSnapshot());
+        sendErr("Мало памяти для импорта");
         return;
     } catch (...) {
-        sendErr("import failed");
+        sendErr("Ошибка импорта");
         return;
     }
     logHeap("import", before, heapSnapshot());
     if (!ok) { sendErr(sched_courseError().c_str()); return; }
-    sendJSON(200, String("{\"ok\":true,\"revision\":") + draftRevision + "}");
+    std::string revision,error;
+    if (!course_store::CourseStore().draftRevision(revision,error)) {
+        sendErr("Не удалось подтвердить ревизию"); return;
+    }
+    sendJSON(200, String("{\"ok\":true,\"revision\":\"") + revision.c_str() + "\"}");
 }
 
 // Validation only: parses and checks a v1/v2 course JSON and reports its shape.
 // Nothing is written to LittleFS or NVS, so this is safe while a course runs.
 static void handleCourseValidate() {
-    const String& body = server.arg("plain");
-    if (body.length() == 0) { sendErr("empty body"); return; }
-    if (body.length() > COURSE_JSON_MAX_BYTES) { sendErr("request too large"); return; }
+    String body = server.takeBody();
+    if (body.length() == 0) { sendErr("Нет данных в запросе"); return; }
+    if (body.length() > COURSE_JSON_MAX_BYTES) { sendErr("Превышен размер запроса"); return; }
     if (!courseMemoryOk(body.length(), "validate")) return;
     const HeapSnapshot before = heapSnapshot();
     uint8_t days = 0;
@@ -996,10 +1060,10 @@ static void handleCourseValidate() {
         ok = sched_courseInspect(body, days, events, version, name);
     } catch (const std::bad_alloc&) {
         logHeap("validate failed", before, heapSnapshot());
-        sendErr("not enough memory to validate this file");
+        sendErr("Мало памяти для проверки");
         return;
     } catch (...) {
-        sendErr("validation failed");
+        sendErr("Ошибка проверки");
         return;
     }
     const HeapSnapshot after = heapSnapshot();
@@ -1024,6 +1088,7 @@ static void handleCourseValidate() {
 // ?source=active (default) exports the published course; ?source=draft exports
 // a course that has been validated/imported but not applied yet.
 static void handleCourseExport() {
+    struct Release { ~Release() { course_store::CourseStore::releaseExport(); } } release;
     const bool activeOnly = !(server.hasArg("source") && server.arg("source") == "draft");
     if (!sched_courseExportBegin(activeOnly)) { sendErr(sched_courseError().c_str()); flushResponse(); return; }
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);

@@ -101,7 +101,8 @@ bool importCourse(const std::string& json, std::string& error);
 // Publishes the draft generation. The active generation is only replaced after
 // every day of the draft has been validated. The calendar binding is reset to
 // APPLIED (no calls until an explicit Activate).
-bool applyDraft(std::string& error, std::uint32_t* committing = nullptr);
+bool applyDraft(std::string& error, std::uint32_t* committing = nullptr,
+                void (*beforePublish)() = nullptr);
 
 // Drops the draft and points the draft back at the active generation.
 bool discardDraft(std::string& error);
@@ -118,7 +119,7 @@ enum ExportSource {
 };
 
 // Streaming export. beginExport() snapshots the chosen generation's meta,
-// nextExportChunk() yields the v2 JSON in day-sized pieces so no whole-course
+// nextExportChunk() yields v1/v2 JSON in bounded pieces so no whole-course
 // buffer is built. kExportActive falls back to the draft when nothing has been
 // published yet, because then the draft is all the device has.
 bool beginExport(ExportSource source, std::string& error);

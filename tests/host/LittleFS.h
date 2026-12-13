@@ -1,6 +1,7 @@
 #pragma once
 #include "Arduino.h"
 #include <map>
+#include <set>
 #include <functional>
 #include <cerrno>
 namespace host {
@@ -10,6 +11,8 @@ struct FsFaults {
     std::string renameErrorPath, removeErrorPath;
     int statError=0;
     std::string statErrorPath, directoryPath;
+    std::set<std::string> dirs;
+    std::string failRmdir;
     bool failMkdir=false;
     size_t capacity=2424832;
     unsigned reads=0;
@@ -98,7 +101,20 @@ public:
     }
     size_t totalBytes() const { return host::fs().capacity; }
     size_t usedBytes() const { size_t n=0; for (auto& p:host::files()) n+=p.second.size(); return n; }
-    bool mkdir(const char* /*path*/) { return !host::fs().failMkdir; }
-    bool rmdir(const char* /*path*/) { return true; }
+    bool mkdir(const char* path) {
+        auto& fs=host::fs();
+        if (fs.failMkdir || host::files().count(path) || !fs.dirs.insert(path).second) return false;
+        if (fs.checkpoint) fs.checkpoint();
+        return true;
+    }
+    bool rmdir(const char* path) {
+        auto& fs=host::fs();
+        const std::string prefix=std::string(path)+"/";
+        for (auto& f:host::files()) if (!f.first.compare(0,prefix.size(),prefix)) return false;
+        for (auto& dir:fs.dirs) if (!dir.compare(0,prefix.size(),prefix)) return false;
+        if (fs.failRmdir==path || !fs.dirs.erase(path)) return false;
+        if (fs.checkpoint) fs.checkpoint();
+        return true;
+    }
 };
 static HostLittleFS LittleFS;
