@@ -4,6 +4,11 @@
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <nvs.h>
+#ifdef ARDUINO
+#include <sys/stat.h>
+#include <dirent.h>
+#endif
 
 // The template cache is touched from two FreeRTOS tasks (see CacheGuard).
 #if defined(ARDUINO)
@@ -175,10 +180,13 @@ bool readFileWithCrc(const std::string& path, std::string& json,
     }
     std::string raw;
     const size_t length = file.size();
+    // Bound allocation even for corrupt file metadata, before CRC parsing.
+    if (length > 64 * 1024) { file.close(); error = "oversized course file"; return false; }
     raw.resize(length);
     size_t got = 0;
     if (length > 0) {
         got = file.readBytes(&raw[0], length);
+        if (got != length) { file.close(); error="short read"; return false; }
         raw.resize(got);
     }
     file.close();
@@ -645,37 +653,37 @@ TemplateCacheState& templateCache() {
 // started, otherwise the freshly built set is discarded instead of being
 // published with pre-write content.
 std::uint32_t g_globalEpoch = 0;
-std::map<std::uint32_t, std::uint32_t> g_generationStamp;
-
-std::uint32_t generationStamp(std::uint32_t generation) {
-    std::map<std::uint32_t, std::uint32_t>::const_iterator it =
-        g_generationStamp.find(generation);
-    return it == g_generationStamp.end() ? 0 : it->second;
-}
-
-void noteGenerationMutation(std::uint32_t generation) {
-    static std::uint32_t counter = 0;
-    ++counter;
-    if (counter == 0) counter = 1;  // 0 means "never touched"
-    g_generationStamp[generation] = counter;
-}
-
+// Only in-flight loads need a revision. Nodes live on their caller's stack;
+// link/unlink and invalidation always run under CacheGuard.
+struct CacheEpoch;
+CacheEpoch* readers = nullptr;
 struct CacheEpoch {
-    std::uint32_t global;
-    std::uint32_t generation;
-    CacheEpoch() : global(0), generation(0) {}
+    uint32_t global = 0, id = 0;
+    bool stale = false;
+    CacheEpoch* next = nullptr;
+    CacheEpoch() = default;
+    CacheEpoch(const CacheEpoch&) = delete;
+    void begin(uint32_t generation) {
+        global = g_globalEpoch;
+        id = generation;
+        next = readers;
+        readers = this;
+    }
+    ~CacheEpoch() {
+        if (!id) return;
+        CacheGuard guard;
+        auto link = &readers;
+        while (*link && *link != this) link = &(*link)->next;
+        if (*link) *link = next;
+    }
 };
 
-CacheEpoch captureEpoch(std::uint32_t generation) {
-    CacheEpoch epoch;
-    epoch.global = g_globalEpoch;
-    epoch.generation = generationStamp(generation);
-    return epoch;
+void noteGenerationMutation(uint32_t generation) {
+    for (auto p=readers; p; p=p->next) if (p->id == generation) p->stale = true;
 }
 
-bool epochUnchanged(const CacheEpoch& epoch, std::uint32_t generation) {
-    return g_globalEpoch == epoch.global &&
-           generationStamp(generation) == epoch.generation;
+bool epochUnchanged(const CacheEpoch& epoch, uint32_t generation) {
+    return epoch.id == generation && !epoch.stale && epoch.global == g_globalEpoch;
 }
 
 void clearTemplateCache() {
@@ -748,10 +756,37 @@ bool templatesFilePresent(std::uint32_t generation) {
            LittleFS.exists((base + ".bak").c_str());
 }
 
+// Never infer absence from an unsuccessful open.
+enum class Path { Missing, File, Directory, Error };
+Path probe(const std::string& path) {
+#ifdef ARDUINO
+    struct stat st;
+    if (::stat(("/littlefs" + path).c_str(), &st) != 0)
+        return errno == ENOENT ? Path::Missing : Path::Error;
+    return S_ISDIR(st.st_mode) ? Path::Directory : Path::File;
+#else
+    if (host::fs().statError && (host::fs().statErrorPath.empty() || host::fs().statErrorPath == path)) return Path::Error;
+    if (host::files().count(path)) return Path::File;
+    auto it = host::files().lower_bound(path + "/");
+    return it != host::files().end() && it->first.find(path + "/") == 0 ? Path::Directory : Path::Missing;
+#endif
+}
+
+bool directory(const std::string& path) {
+    const Path type = probe(path);
+    return type == Path::Directory || (type == Path::Missing &&
+        (LittleFS.mkdir(path.c_str()) || probe(path) == Path::Directory));
+}
+
 bool ensureGenerationDir(std::uint32_t generation) {
-    LittleFS.mkdir(kCourseDir);
-    LittleFS.mkdir(generationDir(generation).c_str());
-    return true;
+    return directory(kCourseDir) && directory(generationDir(generation));
+}
+
+bool unlinkKnown(const std::string& path, std::string& error) {
+    const Path type = probe(path);
+    if (type == Path::Missing || (type == Path::File && LittleFS.remove(path.c_str()))) return true;
+    error = "cannot remove " + path;
+    return false;
 }
 
 bool writeAtomic(const std::string& base, const std::string& json,
@@ -795,12 +830,12 @@ bool recoverBase(const std::string& base, bool allowTmpRestore,
     const std::string bak = base + ".bak";
 
     std::string json;
-    if (LittleFS.exists(path.c_str())) {
-        if (readFileWithCrc(path, json, error)) {
-            LittleFS.remove(tmp.c_str());
-            LittleFS.remove(bak.c_str());
-            return true;
-        }
+    const Path type = probe(path);
+    if (type == Path::Error || type == Path::Directory) { error="stat failed"; return false; }
+    if (type == Path::File) {
+        if (readFileWithCrc(path, json, error)) return true;
+        // A transient I/O failure does not prove corruption.
+        if (error == "short read" || error.find("cannot open ") == 0) return false;
         if (LittleFS.exists(bak.c_str())) {
             std::string backup;
             if (readFileWithCrc(bak, backup, error)) {
@@ -934,11 +969,11 @@ std::string makeMetaJson(const CourseMeta& meta, std::string& error) {
 bool readCalendarBlob(const std::string& blob, CalendarState& out,
                       std::string& error) {
     const std::vector<std::string> parts = splitSemicolon(blob);
-    if (parts.size() != 9) {
+    if (parts.size() != 9 && parts.size() != 10) {
         error = "calendar field count mismatch";
         return false;
     }
-    if (parts[0] != "v1") {
+    if (parts[0] != (parts.size() == 9 ? "v1" : "v2")) {
         error = "unsupported calendar version";
         return false;
     }
@@ -953,7 +988,7 @@ bool readCalendarBlob(const std::string& blob, CalendarState& out,
     if (!parseU32(parts[1], active) || !parseU32(parts[2], draft) ||
         !parseU32(parts[3], date) || !parseU32(parts[4], day) ||
         !parseU32(parts[5], length) || !parseU32(parts[6], flags) ||
-        !parseU32(parts[7], failures) || !parseHex32(parts[8], expectedCrc)) {
+        !parseU32(parts[7], failures) || !parseHex32(parts.back(), expectedCrc)) {
         error = "calendar numeric parse error";
         return false;
     }
@@ -970,6 +1005,11 @@ bool readCalendarBlob(const std::string& blob, CalendarState& out,
         error = "calendar value out of range";
         return false;
     }
+    out.backup_generation = 0;
+    if (parts.size() == 10 && !parseU32(parts[8], out.backup_generation)) {
+        error = "invalid backup generation";
+        return false;
+    }
     out.active_generation = active;
     out.draft_generation = draft;
     out.activation_date = date;
@@ -981,7 +1021,7 @@ bool readCalendarBlob(const std::string& blob, CalendarState& out,
 }
 
 std::string makeCalendarBlob(const CalendarState& state) {
-    std::string payload = "v1;";
+    std::string payload = state.backup_generation ? "v2;" : "v1;";
     payload += std::to_string(state.active_generation);
     payload += ';';
     payload += std::to_string(state.draft_generation);
@@ -995,6 +1035,7 @@ std::string makeCalendarBlob(const CalendarState& state) {
     payload += std::to_string(static_cast<unsigned>(state.flags));
     payload += ';';
     payload += std::to_string(static_cast<unsigned>(state.failure_count));
+    if (state.backup_generation) payload += ";" + std::to_string(state.backup_generation);
     return payload + ";" + hex32(CourseStore::crc32(payload));
 }
 
@@ -1106,38 +1147,38 @@ bool readCalendarIfPresent(CalendarState& state, bool& present,
                            std::string& error) {
     present = false;
     error.clear();
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, false)) {
-        error = "cannot open NVS";
-        return false;
-    }
-    if (!prefs.isKey(kCalendarKey)) {
-        prefs.end();
-        return true;
-    }
+    nvs_handle_t handle;
+    esp_err_t rc = nvs_open(kNamespace, NVS_READONLY, &handle);
+    if (rc == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (rc != ESP_OK) { error = "cannot open NVS"; return false; }
+    char raw[160];
+    size_t size = sizeof(raw);
+    rc = nvs_get_str(handle, kCalendarKey, raw, &size);
+    nvs_close(handle);
+    if (rc == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (rc != ESP_OK) { error = "calendar read failed"; return false; }
     present = true;
-    String blob = prefs.getString(kCalendarKey, "");
-    prefs.end();
-    return readCalendarBlob(toStd(blob), state, error);
+    return readCalendarBlob(raw, state, error);
 }
-
 }  // namespace
+
+bool CourseStore::calendarStatus(CalendarState& state, bool& present, std::string& error) {
+    return readCalendarIfPresent(state, present, error);
+}
 
 bool CourseStore::begin(std::string& error) {
     error.clear();
-    if (!LittleFS.mkdir(kCourseDir)) {
-        // mkdir returns false when the directory already exists on some
-        // Arduino cores; that is not an error.
-    }
-    return true;
+    if (directory(kCourseDir)) return true;
+    error = "cannot create course directory";
+    return false;
 }
 
 bool CourseStore::hasCalendar() {
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, true)) return false;
-    const bool present = prefs.isKey(kCalendarKey);
-    prefs.end();
-    return present;
+    CalendarState state;
+    bool present;
+    std::string error;
+    // Legacy yes/no callers must enter the checked load path on ambiguity.
+    return !readCalendarIfPresent(state, present, error) || present;
 }
 
 std::uint32_t CourseStore::loadBootstrapGeneration() {
@@ -1295,6 +1336,26 @@ bool CourseStore::saveDayAtomic(std::uint32_t generation, std::uint8_t day,
     return writeAtomic(dayBase(generation, day), json, error);
 }
 
+bool CourseStore::publishGeneration(const CalendarState& prior, CalendarState& next,
+                                    std::string& error) {
+    std::string ignored;
+    next.backup_generation = prior.backup_generation;
+    if (prior.active_generation && prior.active_generation != next.active_generation &&
+        validateGeneration(prior.active_generation, prior.course_length, ignored)) {
+        next.backup_generation = prior.active_generation;
+    }
+    if (next.backup_generation == next.active_generation) next.backup_generation = 0;
+    if (!saveCalendar(next,error)) {
+        // Re-read all live pointers. A commit may have reached flash despite
+        // an error return; collect never deletes a referenced candidate.
+        collect(ignored);
+        return false;
+    }
+    // GC is best effort after commit. Never roll back a published candidate.
+    collect(ignored);
+    return true;
+}
+
 bool CourseStore::applyCourse(const course::Course& course,
                               std::uint32_t& newGeneration,
                               CalendarState& outState, std::string& error) {
@@ -1309,19 +1370,8 @@ bool CourseStore::applyCourse(const course::Course& course,
     bool hasOld = false;
     if (!readCalendarIfPresent(oldState, hasOld, error)) return false;
 
-    std::uint32_t generation = 1;
-    if (hasOld && oldState.active_generation > 0) {
-        generation = oldState.active_generation + 1;
-    }
-    for (unsigned guard = 0; guard < 10000; ++guard) {
-        if (!LittleFS.exists((metaBase(generation) + ".json").c_str())) break;
-        ++generation;
-    }
-    if (generation == 0) generation = 1;
-    if (!ensureGenerationDir(generation)) {
-        error = "cannot create generation directory";
-        return false;
-    }
+    std::uint32_t generation = 0;
+    if (!createGeneration(generation,error)) return false;
 
     for (std::size_t i = 0; i < course.days.size(); ++i) {
         std::vector<course::Event> events;
@@ -1353,19 +1403,7 @@ bool CourseStore::applyCourse(const course::Course& course,
     next.course_length = meta.course_length;
     next.flags = kApplied;
     next.failure_count = 0;
-    if (!saveCalendar(next, error)) return false;
-
-    if (hasOld) {
-        if (oldState.active_generation > 0 &&
-            oldState.active_generation != generation) {
-            deleteGeneration(oldState.active_generation, error);
-        }
-        if (oldState.draft_generation > 0 &&
-            oldState.draft_generation != generation &&
-            oldState.draft_generation != oldState.active_generation) {
-            deleteGeneration(oldState.draft_generation, error);
-        }
-    }
+    if (!publishGeneration(oldState, next, error)) return false;
     error.clear();
     newGeneration = generation;
     outState = next;
@@ -1387,22 +1425,8 @@ bool CourseStore::saveDraftCourse(const course::Course& course,
     bool hasOld = false;
     if (!readCalendarIfPresent(oldState, hasOld, error)) return false;
 
-    std::uint32_t generation = 1;
-    if (hasOld) {
-        generation = oldState.active_generation;
-        if (oldState.draft_generation > generation) {
-            generation = oldState.draft_generation;
-        }
-        ++generation;
-    }
-    for (unsigned guard = 0; guard < 10000; ++guard) {
-        if (!LittleFS.exists((metaBase(generation) + ".json").c_str())) break;
-        ++generation;
-    }
-    if (!ensureGenerationDir(generation)) {
-        error = "cannot create generation directory";
-        return false;
-    }
+    std::uint32_t generation = 0;
+    if (!createGeneration(generation,error)) return false;
 
     for (std::size_t i = 0; i < course.days.size(); ++i) {
         std::vector<course::Event> events;
@@ -1473,17 +1497,7 @@ bool CourseStore::applyDraft(std::uint32_t draftGeneration,
     next.course_length = meta.course_length;
     next.flags = kApplied;
     next.failure_count = 0;
-    if (!saveCalendar(next, error)) return false;
-
-    if (hasOld && oldState.active_generation > 0 &&
-        oldState.active_generation != draftGeneration) {
-        deleteGeneration(oldState.active_generation, error);
-    }
-    if (hasOld && oldState.draft_generation > 0 &&
-        oldState.draft_generation != draftGeneration &&
-        oldState.draft_generation != oldState.active_generation) {
-        deleteGeneration(oldState.draft_generation, error);
-    }
+    if (!publishGeneration(oldState, next, error)) return false;
     error.clear();
     outState = next;
     return true;
@@ -1504,16 +1518,8 @@ bool CourseStore::cloneGeneration(std::uint32_t from,
         return false;
     }
 
-    std::uint32_t generation = from + 1;
-    for (unsigned guard = 0; guard < 10000; ++guard) {
-        if (!LittleFS.exists((metaBase(generation) + ".json").c_str())) break;
-        ++generation;
-    }
-    if (generation == 0) generation = 1;
-    if (!ensureGenerationDir(generation)) {
-        error = "cannot create generation directory";
-        return false;
-    }
+    std::uint32_t generation = 0;
+    if (!createGeneration(generation,error)) return false;
 
     std::string scratch;
     if (meta.layout == kLayoutTemplates) {
@@ -1607,21 +1613,29 @@ bool CourseStore::createGeneration(std::uint32_t& outGeneration,
         ++generation;
     }
     if (generation == 0) generation = 1;
-    for (unsigned guard = 0; guard < 10000; ++guard) {
-        const std::string meta = metaBase(generation) + ".json";
-        const std::string first = dayBase(generation, 0) + ".json";
-        if (!LittleFS.exists(meta.c_str()) &&
-            !LittleFS.exists((metaBase(generation) + ".tmp").c_str()) &&
-            !LittleFS.exists(first.c_str())) {
-            break;
-        }
+    const size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+    if (used >= total || total - used < 8192) {
+        error = "not enough space in LittleFS";
+        return false;
+    }
+    unsigned guard = 0;
+    while (generation) {
+        const Path entry = probe(generationDir(generation));
+        if (entry == Path::Error) { error="generation stat failed"; return false; }
+        if (entry == Path::Missing && generation != state.backup_generation &&
+            generation != state.active_generation && generation != state.draft_generation) break;
+        if (++guard >= 10000) { error = "generation search failed"; return false; }
         ++generation;
     }
-    if (!ensureGenerationDir(generation)) {
+    if (!generation || !ensureGenerationDir(generation)) {
         error = "cannot create generation directory";
         return false;
     }
-    error.clear();
+    // The collector may only touch generations explicitly owned by this firmware.
+    if (!writeFileWithCrc(basePath(generation, "owner"), "gong:" + std::to_string(generation), error)) {
+        LittleFS.rmdir(generationDir(generation).c_str());
+        return false;
+    }
     outGeneration = generation;
     return true;
 }
@@ -1667,24 +1681,119 @@ bool CourseStore::validateGeneration(std::uint32_t generation,
     return true;
 }
 
-bool CourseStore::deleteGeneration(std::uint32_t generation,
-                                   std::string& error) {
-    error.clear();
-    if (generation == 0) return true;
-    for (std::uint8_t i = 0; i < course::kMaxDays; ++i) {
-        const std::string base = dayBase(generation, i);
-        LittleFS.remove((base + ".json").c_str());
-        LittleFS.remove((base + ".tmp").c_str());
-        LittleFS.remove((base + ".bak").c_str());
+namespace {
+bool references(CalendarState& state, uint32_t& boot, std::string& error) {
+    bool present;
+    if (!readCalendarIfPresent(state, present, error)) return false;
+    boot = 0;
+    nvs_handle_t h;
+    esp_err_t rc = nvs_open(kNamespace, NVS_READONLY, &h);
+    if (rc == ESP_ERR_NVS_NOT_FOUND && !present) return true;
+    if (rc == ESP_OK) {
+        rc = nvs_get_u32(h, kBootstrapKey, &boot);
+        nvs_close(h);
+        if (rc == ESP_OK || rc == ESP_ERR_NVS_NOT_FOUND) return true;
     }
-    const std::string meta = metaBase(generation);
-    LittleFS.remove((meta + ".json").c_str());
-    LittleFS.remove((meta + ".tmp").c_str());
-    LittleFS.remove((meta + ".bak").c_str());
-    const std::string tpl = templateBase(generation);
-    LittleFS.remove((tpl + ".json").c_str());
-    LittleFS.remove((tpl + ".tmp").c_str());
-    LittleFS.remove((tpl + ".bak").c_str());
+    error = "cannot read bootstrap";
+    return false;
+}
+
+bool live(const CalendarState& s, uint32_t boot, uint32_t id) {
+    return id == boot || id == s.active_generation || id == s.draft_generation || id == s.backup_generation;
+}
+
+// Bounded inventory: overflow or an unreadable directory must not lead to deletion.
+struct Inventory {
+    uint32_t ids[32];
+    int count = 0;
+    bool add(const std::string& name) {
+        uint32_t id;
+        if (name.empty() || name[0] != 'g' || !parseU32(name.substr(1), id) ||
+            !id || name != "g" + std::to_string(id)) return true;
+        for (int i=0; i<count; ++i) if (ids[i]==id) return true;
+        if (count == 32) return false;
+        ids[count++] = id;
+        return true;
+    }
+    bool scan() {
+#ifdef ARDUINO
+        DIR* root = opendir("/littlefs/course");
+        if (!root) return errno == ENOENT;
+        bool ok = true;
+        while (ok) {
+            errno = 0;
+            dirent* entry = readdir(root);
+            if (!entry) { ok = !errno; break; }
+            if (entry->d_type == DT_DIR) ok = add(entry->d_name);
+        }
+        closedir(root);
+        return ok;
+#else
+        for (const auto& p : host::files()) {
+            if (p.first.find("/course/g") != 0) continue;
+            if (!add(p.first.substr(8, p.first.find('/',8)-8))) return false;
+        }
+        return true;
+#endif
+    }
+};
+} // namespace
+
+int CourseStore::generationCount() {
+    Inventory all;
+    return all.scan() ? all.count : -1;
+}
+
+bool CourseStore::collect(std::string& error) {
+    CalendarState state;
+    uint32_t boot;
+    if (!references(state, boot, error)) return false;
+    Inventory all;
+    if (!all.scan()) { error = "cannot inventory course storage"; return false; }
+    bool validated = false;
+    for (int i=0; i<all.count; ++i) {
+        const uint32_t id = all.ids[i];
+        if (live(state, boot, id)) continue;
+        std::string marker, ignored;
+        if (!readFileWithCrc(basePath(id,"owner"), marker, ignored) || marker != "gong:" + std::to_string(id)) continue;
+        if (!validated) {
+            const uint32_t current = state.active_generation ? state.active_generation : boot;
+            CourseMeta meta;
+            if (!current) continue; // unknown NVS history: preserve possible sole copy
+            if (!loadMeta(current,meta,error) ||
+                (state.active_generation && meta.course_length != state.course_length) ||
+                !validateGeneration(current,meta.course_length,error)) {
+                // Never delete on an uncertain live copy. A replacement import
+                // may still use a fresh directory after its own space check.
+                error.clear();
+                return true;
+            }
+            validated = true;
+        }
+        if (!deleteGeneration(id,error)) return false;
+    }
+    return true;
+}
+
+bool CourseStore::deleteGeneration(std::uint32_t generation, std::string& error) {
+    error.clear();
+    if (!generation) return true;
+    CalendarState state;
+    uint32_t boot;
+    if (!references(state,boot,error)) return false;
+    if (live(state,boot,generation)) { error = "protected generation"; return false; }
+    for (unsigned i=0; i<course::kMaxDays+2; ++i) {
+        const auto base = i < course::kMaxDays ? dayBase(generation,i) :
+            (i == course::kMaxDays ? metaBase(generation) : templateBase(generation));
+        for (const char* ext : {".json", ".tmp", ".bak"})
+            if (!unlinkKnown(base+ext,error)) return false;
+    }
+    if (!unlinkKnown(basePath(generation,"owner"),error)) return false;
+    const auto dir = generationDir(generation);
+    if (probe(dir)!=Path::Missing && !LittleFS.rmdir(dir.c_str())) {
+        error = "cannot remove " + dir;
+        return false;
+    }
     invalidateTemplatesFor(generation);
     return true;
 }
@@ -1715,23 +1824,12 @@ bool CourseStore::setPendingGeneration(std::uint32_t generation,
 }
 
 bool CourseStore::reclaimPendingGeneration(std::string& error) {
+    // Legacy, unauthenticated number: never use as authority for deletion.
     error.clear();
     const std::string path = std::string(kCourseDir) + "/pending_gen";
-    if (!LittleFS.exists(path.c_str())) return true;
-    File file = LittleFS.open(path.c_str(), "r");
-    if (!file) {
-        error = "cannot read pending generation";
-        return false;
-    }
-    const String raw = file.readString();
-    file.close();
-    LittleFS.remove(path.c_str());
-    std::uint32_t generation = 0;
-    if (!parseU32(toStd(raw).substr(0, toStd(raw).find('\n')), generation)) {
-        // A corrupt marker must not block the scheduler.
-        return true;
-    }
-    return deleteGeneration(generation, error);
+    if (probe(path) == Path::Missing) return true;
+    error = "legacy pending marker retained";
+    return false;
 }
 
 bool CourseStore::recover(std::string& error) {
@@ -1770,12 +1868,14 @@ bool CourseStore::recover(std::string& error) {
         if (templatesFilePresent(state.draft_generation)) {
             recoverBase(templateBase(state.draft_generation), true, ignored);
         }
-        for (std::uint8_t i = 0; i < state.course_length; ++i) {
-            recoverBase(dayBase(state.draft_generation, i), true, ignored);
+        CourseMeta draft;
+        if (loadMeta(state.draft_generation, draft, ignored)) {
+            for (std::uint8_t i = 0; i < draft.course_length; ++i)
+                recoverBase(dayBase(state.draft_generation, i), true, ignored);
         }
     }
     // Recovery touched the files on disk; never keep a set loaded before it.
-    clearTemplateCache();
+    invalidateTemplates();
     return validateGeneration(state.active_generation, state.course_length,
                               error);
 }
@@ -1822,8 +1922,9 @@ bool writePartsStreamed(const std::string& base, const CourseStore::RawPart* par
         return false;
     }
 
+    if (!verifyFileStreamed(tmp, stored, total, error)) return false;
     if (LittleFS.exists(path.c_str())) {
-        if (LittleFS.exists(bak.c_str())) LittleFS.remove(bak.c_str());
+        if (!unlinkKnown(bak,error)) return false;
         if (!LittleFS.rename(path.c_str(), bak.c_str())) {
             LittleFS.remove(tmp.c_str());
             error = "cannot back up " + path;
@@ -1835,13 +1936,8 @@ bool writePartsStreamed(const std::string& base, const CourseStore::RawPart* par
         error = "cannot publish " + path;
         return false;
     }
-    LittleFS.remove(bak.c_str());
-
-    if (!verifyFileStreamed(path, stored, total, error)) {
-        LittleFS.remove(path.c_str());
-        return false;
-    }
-    return true;
+    if (!verifyFileStreamed(path, stored, total, error)) return false;
+    return unlinkKnown(bak,error);
 }
 
 }  // namespace
@@ -1875,7 +1971,7 @@ bool CourseStore::writeTemplatesParts(std::uint32_t generation, const RawPart* p
         error = "no template fragments";
         return false;
     }
-    ensureGenerationDir(generation);
+    if (!ensureGenerationDir(generation)) { error = "cannot create generation directory"; return false; }
     if (!writePartsStreamed(templateBase(generation), parts, count, error)) return false;
     invalidateTemplatesFor(generation);
     return true;
@@ -1913,7 +2009,7 @@ bool CourseStore::writeTemplates(
         error = "too many template events";
         return false;
     }
-    ensureGenerationDir(generation);
+    if (!ensureGenerationDir(generation)) { error = "cannot create generation directory"; return false; }
     if (!writeAtomic(templateBase(generation), json, error)) return false;
     // Only this generation's cached set is stale; a running course keeps its own.
     invalidateTemplatesFor(generation);
@@ -1963,7 +2059,7 @@ bool CourseStore::prepareTemplates(std::uint32_t generation, std::string& error)
         CacheGuard guard;
         if (findTemplateSetLocked(generation) != nullptr) return true;
         // Remember the revision this load is based on.
-        epoch = captureEpoch(generation);
+        epoch.begin(generation);
     }
     // Build outside the lock: LittleFS + parsing never run under it.
     TemplateSet loaded;
@@ -2004,7 +2100,7 @@ bool CourseStore::prepareActiveTemplates(std::uint32_t generation,
         CacheGuard guard;
         const TemplateCacheState& cache = templateCache();
         if (cache.active.loaded && cache.active.generation == generation) return true;
-        epoch = captureEpoch(generation);
+        epoch.begin(generation);
     }
     TemplateSet loaded;
     if (!loadIntoSlot(*this, generation, loaded, error)) return false;
@@ -2256,25 +2352,7 @@ bool CourseStore::applyCompactCourse(const course::Course& course,
     next.course_length = meta.course_length;
     next.flags = kApplied;
     next.failure_count = 0;
-    if (!saveCalendar(next, error)) {
-        std::string scratch;
-        deleteGeneration(generation, scratch);
-        return false;
-    }
-
-    if (hasOld) {
-        if (oldState.active_generation > 0 &&
-            oldState.active_generation != generation) {
-            std::string scratch;
-            deleteGeneration(oldState.active_generation, scratch);
-        }
-        if (oldState.draft_generation > 0 &&
-            oldState.draft_generation != generation &&
-            oldState.draft_generation != oldState.active_generation) {
-            std::string scratch;
-            deleteGeneration(oldState.draft_generation, scratch);
-        }
-    }
+    if (!publishGeneration(oldState, next, error)) return false;
     error.clear();
     newGeneration = generation;
     outState = next;

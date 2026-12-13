@@ -101,7 +101,7 @@ bool importCourse(const std::string& json, std::string& error);
 // Publishes the draft generation. The active generation is only replaced after
 // every day of the draft has been validated. The calendar binding is reset to
 // APPLIED (no calls until an explicit Activate).
-bool applyDraft(std::string& error);
+bool applyDraft(std::string& error, std::uint32_t* committing = nullptr);
 
 // Drops the draft and points the draft back at the active generation.
 bool discardDraft(std::string& error);

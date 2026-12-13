@@ -10,6 +10,12 @@
 #include <stdexcept>
 
 extern "C" { bool gong_allocation_forbidden=false; }
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HOST_ASAN 1
+#endif
+#endif
+#if !defined(HOST_ASAN) && !defined(__SANITIZE_ADDRESS__)
 void* operator new(size_t n) {
     if (host::forbidAllocation()) std::abort();
     if (host::failNewAfter()==0) { host::failNewAfter()=-1; throw std::bad_alloc(); }
@@ -20,6 +26,17 @@ void* operator new(size_t n) {
 void operator delete(void* p) noexcept { std::free(p); }
 void* operator new[](size_t n) { return ::operator new(n); }
 void operator delete[](void* p) noexcept { ::operator delete(p); }
+#elif defined(HOST_WRAP_NOTHROW)
+// Keep ASan's allocator/deallocator pair. Only intercept the scheduler's
+// explicit nothrow allocation sites to exercise the same OOM cases.
+extern "C" void* __real__ZnwmRKSt9nothrow_t(size_t, const std::nothrow_t&) noexcept;
+extern "C" void* __wrap__ZnwmRKSt9nothrow_t(size_t n, const std::nothrow_t& tag) noexcept {
+    int& remaining = host::failNewAfter();
+    if (remaining == 0) { remaining = -1; return nullptr; }
+    if (remaining > 0) --remaining;
+    return __real__ZnwmRKSt9nothrow_t(n, tag);
+}
+#endif
 // The regular build fences C++ new and the injected JSON pool. --malloc-fence
 // also intercepts malloc/calloc/realloc on macOS. UBSan alone is not a C fence;
 // the hook below is available when a working ASan runtime calls it.

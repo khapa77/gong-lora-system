@@ -1,6 +1,10 @@
 #include "webhandler.h"
 
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
+#include <esp_timer.h>
+#include "rtchandler.h"
+#include "course_store.h"
 #include <new>
 #include "config.h"
 #include "sysstate.h"
@@ -370,6 +374,7 @@ static void flushResponse() {
     respBody = String();
 }
 
+static uint32_t draftRevision;
 static void dispatch(void (*fn)(), uint8_t flags) {
     respCode = 0;
     respPage = nullptr;
@@ -378,19 +383,25 @@ static void dispatch(void (*fn)(), uint8_t flags) {
     // only ever touched from this (loopTask) side.
     if ((flags & R_AUTH) && !checkAuth())   { flushResponse(); return; }
     if ((flags & R_CSRF) && !checkOrigin()) { flushResponse(); return; }
+    // Single HTTP writer. Invalidate even on an uncertain write, including
+    // in-place draft edits. Old clients without a revision remain supported.
+    if ((flags & R_CSRF) && server.uri().startsWith("/api/course/") &&
+        server.uri() != "/api/course/apply") draftRevision = esp_random() | 1u;
     if (flags & R_STREAM) {
-        // The handler owns the socket: no sys_lock, no buffered flush.
-        fn();
+        // A partial download must not appear complete on allocation failure.
+        try { fn(); } catch (...) { server.client().stop(); }
         return;
     }
     if (flags & R_NOLOCK) {
-        fn();
+        try { fn(); } catch (...) { sendErr("Ошибка обработки запроса"); }
         flushResponse();
         return;
     }
-    sys_lock();
-    fn();
-    sys_unlock();
+    try {
+        sys_lock();
+        struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+        fn();
+    } catch (...) { sendErr("Ошибка обработки запроса"); }
     flushResponse();
 }
 
@@ -556,6 +567,80 @@ static String statusJSON() {
     String s;
     serializeJson(doc, s);
     return s;
+}
+
+static uint32_t imageBytes;
+
+static void diagTime(JsonObject root, const char* key, time_t value) {
+    struct tm tm;
+    char text[24];
+    if (value > 0 && localtime_r(&value, &tm) && tm.tm_year >= 124 &&
+        strftime(text,sizeof(text),"%d.%m.%Y %H:%M:%S",&tm)) root[key] = text;
+    else root.remove(key);
+}
+
+static void handleDiagnostics() {
+    DynamicJsonDocument doc(2048);
+    JsonObject root = doc.to<JsonObject>();
+    bool idle;
+    {
+        sys_lock();
+        struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+        sched_diagnostics(root);
+        root["rtc"] = !rtc_isPresent() ? 0 : rtc_hasValidTime() ? 2 : 1;
+        root["audio"] = mp3_errorActive() ? 0 : relay_isBusy() ? 2 : 1;
+        idle = !relay_isBusy() && (!root["next"].is<uint32_t>() ||
+               root["next"].as<uint32_t>() > uint32_t(time(nullptr)) + 30);
+    }
+    diagTime(root,"now",time(nullptr));
+    for (auto key : {"last","next"}) diagTime(root,key,root[key].as<uint32_t>());
+    root["fw"] = FW_VERSION;
+#ifdef GONG_REV
+    root["git"] = GONG_REV;
+#endif
+    root["reset"] = sys_resetReason();
+    root["up"] = uint32_t(esp_timer_get_time()/1000000);
+    root["wifi"] = int(WiFi.getMode());
+    root["connected"] = WiFi.status()==WL_CONNECTED;
+    root["heap"] = ESP.getHeapSize();
+    root["free"] = ESP.getFreeHeap();
+    root["min"] = ESP.getMinFreeHeap();
+    root["block"] = ESP.getMaxAllocHeap();
+    root["flash"] = ESP.getFlashChipSize();
+    const auto part = esp_ota_get_running_partition();
+    if (part) root["app"] = part->size;
+    if (imageBytes) root["image"] = imageBytes;
+    // Only loopTask updates the snapshot. Never walk directories on light polls.
+    static uint32_t sampled, total, used, active;
+    static int generations = -1;
+    static String title;
+    const uint32_t id = root["active"] | 0u;
+    root["mounted"] = sys_fsOk();
+    if (sys_fsOk() && idle && server.hasArg("storage") &&
+        (!sampled || millis()-sampled >= 15000)) {
+        course_store::CourseStore store;
+        course_store::CourseMeta meta;
+        std::string error;
+        title = id && store.loadMeta(id,meta,error) ? meta.name.c_str() : "";
+        active = id;
+        total = LittleFS.totalBytes();
+        used = LittleFS.usedBytes();
+        generations = store.generationCount();
+        sampled = millis();
+    }
+    if (sampled && sys_fsOk()) {
+        root["age"] = (millis()-sampled)/1000;
+        if (active==id && title.length()) root["course"] = title;
+        if (total && used<=total) { root["fs"] = total; root["used"] = used; }
+        if (generations>=0) root["generations"] = generations;
+    }
+    String body;
+    if (!root || doc.overflowed() || !body.reserve(measureJson(doc)+1)) {
+        sendErr("Недостаточно памяти"); return;
+    }
+    serializeJson(doc,body);
+    server.sendHeader("Cache-Control","no-store");
+    sendJSON(200,body);
 }
 
 static void handleStatus() { sendJSON(200, statusJSON()); }
@@ -830,6 +915,11 @@ static void handleCourseRename() {
 // that a bad_alloc from any std::string/vector ends as a JSON error instead of
 // std::terminate()/abort().
 static void handleCourseApply() {
+    if (server.hasArg("revision") && (!draftRevision || server.arg("revision") != String(draftRevision))) {
+        sendJSON(409, "{\"ok\":false,\"err\":\"Черновик изменён. Повторите импорт.\"}");
+        return;
+    }
+    draftRevision = 0;
     const HeapSnapshot before = heapSnapshot();
     bool ok = false;
     try {
@@ -884,7 +974,7 @@ static void handleCourseImport() {
     }
     logHeap("import", before, heapSnapshot());
     if (!ok) { sendErr(sched_courseError().c_str()); return; }
-    sendOK();
+    sendJSON(200, String("{\"ok\":true,\"revision\":") + draftRevision + "}");
 }
 
 // Validation only: parses and checks a v1/v2 course JSON and reports its shape.
@@ -955,7 +1045,8 @@ static void handleCourseExport() {
         }
         delay(1);   // feed the watchdog between days
     }
-    server.sendContent("");
+    if (done) server.sendContent("");
+    else server.client().stop();
 }
 
 // -------------------------------------------------------
@@ -969,7 +1060,7 @@ static void handlePlay() {
     int loop  = doc["loop"]  | 1;
     // Проверка диапазона и ограничения живут в mp3_manualPlay(): тот же путь
     // вызывает физическая кнопка, поэтому правила не могут разойтись.
-    if (!mp3_manualPlay(track, vol, loop)) { sendErr("track 1-99"); return; }
+    if (!mp3_manualPlay(track, vol, loop)) { sendErr("Проверьте номер трека (1–99) и аудиофайл"); return; }
     sendOK();
 }
 
@@ -1115,6 +1206,7 @@ static void handleNotFound() { reply(404, "text/plain", "Not found"); }
 // Public setup / loop
 // -------------------------------------------------------
 void web_setup() {
+    imageBytes = ESP.getSketchSize();
     loadAuth();
 
     // Authorization is always collected once collectHeaders() has been called
@@ -1132,6 +1224,7 @@ void web_setup() {
 
     route("/api/time",          HTTP_POST,   handleTimeSet,        R_WRITE);
     route("/api/logs",          HTTP_GET,    handleLogs,           R_AUTH);
+    route("/api/diagnostics", HTTP_GET, handleDiagnostics, R_AUTH | R_NOLOCK);
     route("/api/status",        HTTP_GET,    handleStatus,         R_AUTH);
 
     route("/api/auth/status",   HTTP_GET,    handleAuthStatus,     R_OPEN);
@@ -1141,7 +1234,7 @@ void web_setup() {
     route("/api/days",          HTTP_GET,    handleDaysStatus,     R_AUTH);
     route("/api/day",           HTTP_GET,    handleDayGet,         R_AUTH);
     route("/api/day/activate",  HTTP_POST,   handleDayActivate,    R_WRITE);
-    route("/api/course/retry", HTTP_POST, handleCourseRetry, R_WRITE);
+    route("/api/course/retry", HTTP_POST, handleCourseRetry, R_WRITE | R_NOLOCK);
     route("/api/day/entry",     HTTP_POST,   handleDayEntryPOST,   R_WRITE);
     route("/api/day/entry",     HTTP_PUT,    handleDayEntryPUT,    R_WRITE);
     route("/api/day/entry",     HTTP_DELETE, handleDayEntryDELETE, R_WRITE);

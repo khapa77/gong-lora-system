@@ -57,7 +57,10 @@ static bool authResetFailed = false;
 // «гонг может не прозвучать или звучит неверно» — LED мигает 5 Гц (наивысший
 // приоритет), независимо от подсказок кнопки. Исторические записи в логе,
 // отклонённые HTTP-запросы и штатное отсутствие Wi-Fi сюда НЕ входят.
+static bool startupFailed = false;
+
 bool sys_deviceError() {
+    if (startupFailed) return true;
     return !sys_fsOk()                 // LittleFS не смонтирована
         || !timeIsSet()                // нет валидного времени/RTC
         || sched_hasError()            // расписание/курс не читаются
@@ -98,8 +101,21 @@ static bool onGongFire(uint8_t track, uint8_t loop, uint8_t vol, uint32_t* tag) 
 #define CONTROL_TASK_STACK    8192
 #define CONTROL_PERIOD_MS     10
 
+// Never serve a partially running scheduler. Keep the fault visible without
+// a restart loop if memory or task registration fails during startup.
+static void startupFault(const char* module) {
+    startupFailed = true;
+    logPrintf("[MAIN] startup failed: %s\n", module);
+    for (;;) {
+        led_loop();
+        if (esp_task_wdt_status(nullptr) == ESP_OK) esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(CONTROL_PERIOD_MS));
+    }
+}
+
 static void controlTask(void*) {
-    esp_task_wdt_add(nullptr);   // M-9: a wedged schedule loop must reboot, not sit silent
+    // setup registers this handle with TWDT before allowing the first tick.
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     uint32_t lastSchedCheck = 0;
     for (;;) {
         esp_task_wdt_reset();
@@ -231,7 +247,7 @@ void setup() {
 
     time_setup();    // TZ + DS3231 → system clock (NTP starts once STA is up)
     mp3_setup();
-    mp3_startAudioTask();
+    if (!mp3_startAudioTask()) startupFault("audio");
     relay_setup();   // before sched_setup(): a catch-up gong may fire from it
     sched_setup();
     device_setup();  // number + label → AP name / mDNS host (before wifi_setup)
@@ -240,10 +256,14 @@ void setup() {
 
     // M-9: both tasks are watched — a web handler stuck in loopTask and a
     // wedged controlTask each reboot the board after 30 s.
-    esp_task_wdt_init(30, true);
-    esp_task_wdt_add(NULL);
-    xTaskCreatePinnedToCore(controlTask, "control", CONTROL_TASK_STACK, nullptr,
-                            CONTROL_TASK_PRIORITY, nullptr, 1);
+    if (esp_task_wdt_init(30, true) != ESP_OK || esp_task_wdt_add(NULL) != ESP_OK)
+        startupFault("loop WDT");
+    TaskHandle_t control = nullptr;
+    if (xTaskCreatePinnedToCore(controlTask, "control", CONTROL_TASK_STACK, nullptr,
+                                CONTROL_TASK_PRIORITY, &control, 1) != pdPASS)
+        startupFault("control");
+    if (!control || esp_task_wdt_add(control) != ESP_OK) startupFault("control WDT");
+    xTaskNotifyGive(control);
 
     logPrintf("[MAIN] All modules ready. Entering main loop.\n");
 }

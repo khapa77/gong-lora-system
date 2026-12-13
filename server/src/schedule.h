@@ -23,6 +23,7 @@ void   sched_check();     // call every second from main loop
 // will fire (not ready, suspended, time not set, no upcoming event). Used only
 // for relay pre-warming: the schedule itself is untouched.
 long   sched_msToNext();
+void sched_diagnostics(JsonObject out);
 
 bool   sched_add(uint8_t h, uint8_t m, const String& desc, uint8_t track, uint8_t loop, uint8_t vol = DEFAULT_VOLUME);
 bool   sched_edit(uint32_t id, uint8_t h, uint8_t m,

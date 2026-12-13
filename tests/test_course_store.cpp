@@ -225,7 +225,7 @@ void second_generation_replaces_old() {
           "apply second");
     check(generation == 2, "second generation");
     check(state.active_generation == 2, "active second");
-    check(!LittleFS.exists("/course/g1/meta.json"), "old generation removed");
+    check(state.backup_generation == 1 && store.generationExists(1), "old generation reserved");
     check(LittleFS.exists("/course/g2/meta.json"), "new generation present");
     check(store.validateGeneration(2, 3, error), "new generation validates");
 }
@@ -254,7 +254,7 @@ void draft_is_independent() {
     check(store.applyDraft(2, state, error), "apply draft: " + error);
     check(state.active_generation == 2, "draft published");
     check(state.flags == course_store::kApplied, "published is APPLIED");
-    check(!LittleFS.exists("/course/g1/meta.json"), "old active removed");
+    check(state.backup_generation == 1 && store.generationExists(1), "old active reserved");
 }
 
 void day_atomic_replacement() {
@@ -958,9 +958,8 @@ void compact_apply_states_and_sizes() {
     check(state.active_generation == compact, "active generation not switched");
     check(state.course_length == 14, "course length");
 
-    // The old generation is reclaimed and the new one resolves through its own
-    // cache only.
-    check(!store.generationExists(expanded), "old generation was kept");
+    // The backup must not interfere with the new cache.
+    check(state.backup_generation == expanded && store.generationExists(expanded), "expanded backup");
     check(store.prepareTemplates(compact, error), "prepare compact: " + error);
     check(store.cachedTemplateGeneration() == compact, "cache generation");
     course::Day day;

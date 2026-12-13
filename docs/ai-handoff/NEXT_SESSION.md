@@ -1,3 +1,8 @@
+# Автономность · standalone-max-button · база 73e3271
+
+Этап 7: 3235/0 HOST, 3218/0 ASan+UBSan, чистая сборка PASS (Flash 93,1%, RAM 21,6%). Замечания независимого ревью обработаны. Следующий этап — отдельный стенд только после разрешения. См. IMPLEMENTATION-REPORT.md, TEST-RESULTS.md, HARDWARE-TEST-PLAN.md. См. IMPLEMENTATION-PLAN.md. Ниже предыдущая передача.
+
+<!-- handoff -->
 # Следующая сессия: стендовая проверка кнопки + LED, затем курсов A–F
 
 Актуально на **2026-11-27**. Ветка **`standalone-max-button`** (worktree

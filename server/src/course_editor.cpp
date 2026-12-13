@@ -1,4 +1,7 @@
 #include "course_editor.h"
+#ifdef ARDUINO
+#include "sysstate.h"
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -681,6 +684,28 @@ bool readGeneration(course_store::CalendarState& cal, std::uint32_t& generation,
 
 // Copy-on-write: the active generation is never edited in place. The first
 // draft write clones it and moves the NVS draft pointer to the clone.
+// The HTTP task is the only draft writer. Rebase only the draft pointer
+// under the scheduler mutex; all slow generation I/O remains outside it.
+bool publishPointer(course_store::CourseStore& store, course_store::CalendarState& next,
+                    const course_store::CalendarState& expected, std::string& error) {
+#ifdef ARDUINO
+    sys_lock();
+    struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+#endif
+    course_store::CalendarState current;
+    if (!store.loadCalendar(current, error)) return false;
+    if (current.active_generation != expected.active_generation ||
+        current.draft_generation != expected.draft_generation) {
+        error = "calendar changed";
+        return false;
+    }
+    const auto draft = next.draft_generation;
+    next = current;
+    if (draft == current.draft_generation) return true;
+    next.draft_generation = draft;
+    return store.saveCalendar(next, error);
+}
+
 bool ensureDraft(course_store::CalendarState& cal, std::uint32_t& generation,
                  std::string& error) {
     course_store::CourseStore store;
@@ -699,7 +724,7 @@ bool ensureDraft(course_store::CalendarState& cal, std::uint32_t& generation,
     if (!store.cloneGeneration(cal.active_generation, cloned, error)) return false;
     course_store::CalendarState next = cal;
     next.draft_generation = cloned;
-    if (!store.saveCalendar(next, error)) {
+    if (!publishPointer(store,next,cal,error)) {
         std::string ignored;
         store.deleteGeneration(cloned, ignored);
         return false;
@@ -716,7 +741,7 @@ bool commitDraft(course_store::CalendarState& cal, std::uint32_t built,
     course_store::CourseStore store;
     course_store::CalendarState next = cal;
     next.draft_generation = built;
-    if (!store.saveCalendar(next, error)) {
+    if (!publishPointer(store,next,cal,error)) {
         std::string ignored;
         store.deleteGeneration(built, ignored);
         return false;
@@ -883,6 +908,56 @@ ExportState& exportState() {
 
 // Internal, bounded implementations. Declared here because the public wrappers
 // below (which convert a bad_alloc into a normal error) call them first.
+static bool templateLimits(const char* data, const ScannedCourse& doc,
+                           std::vector<const TemplateSlice*>& used, std::string& error) {
+    std::size_t uniqueEvents = 0;
+    for (std::size_t i = 0; i < doc.days.size(); ++i) {
+        bool reference = false;
+        std::string name;
+        Slice dayPayload;
+        if (!classifyDay(data, doc, i, reference, name, dayPayload, error)) return false;
+        if (!reference) continue;
+        bool seen = false;
+        for (std::size_t k = 0; k < used.size(); ++k) {
+            if (used[k]->name == name) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;  // occurrences share one copy
+        const TemplateSlice* slice = nullptr;
+        for (std::size_t t = 0; t < doc.templates.size(); ++t) {
+            if (doc.templates[t].name == name) {
+                slice = &doc.templates[t];
+                break;
+            }
+        }
+        if (slice == nullptr) {
+            error = "day " + std::to_string(i) + ": unknown template: " + name;
+            return false;
+        }
+        if (used.size() >= course_store::CourseStore::kMaxTemplates) {
+            error = "too many templates";
+            return false;
+        }
+        // Bounded validation and counting: one event at a time.
+        std::vector<course::Event> events;
+        std::string parseError;
+        if (!course::parseEventArrayBounded(data + slice->body.begin, slice->body.length,
+                                            events, parseError)) {
+            error = "template " + slice->name + ": " + parseError;
+            return false;
+        }
+        uniqueEvents += events.size();
+        if (uniqueEvents > course_store::CourseStore::kMaxTemplateEvents) {
+            error = "too many template events";
+            return false;
+        }
+        used.push_back(slice);
+    }
+    return true;
+}
+
 static bool inspectCourseBody(const char* data, std::size_t size, Inspection& out,
                               std::string& error);
 static bool importCourseBody(const char* data, std::size_t size, std::string& error);
@@ -913,6 +988,8 @@ static bool inspectCourseBody(const char* data, std::size_t size, Inspection& ou
     out = Inspection();
     ScannedCourse doc;
     if (!scanCourse(data, size, doc, error)) return false;
+    std::vector<const TemplateSlice*> used;
+    if (!templateLimits(data,doc,used,error)) return false;
     std::uint32_t events = 0;
     for (std::size_t i = 0; i < doc.days.size(); ++i) {
         course::Day day;
@@ -1201,11 +1278,12 @@ bool setPreset(std::uint8_t days, std::string& error) {
         return false;
     }
     course_store::CourseStore store;
-    const bool published = store.hasCalendar();
+    bool published;
     course_store::CalendarState cal;
+    if (!store.calendarStatus(cal, published, error) || !store.collect(error)) return false;
     std::uint32_t source = 0;
     if (published) {
-        if (!ensureDraft(cal, source, error)) return false;
+        source = cal.draft_generation;
     } else {
         // Nothing to inherit: the preset becomes the bootstrap draft and no
         // calendar is written until Apply.
@@ -1265,11 +1343,12 @@ static bool importCourseBody(const char* data, std::size_t size, std::string& er
     if (!scanCourse(data, size, doc, error)) return false;
 
     course_store::CourseStore store;
-    const bool published = store.hasCalendar();
+    bool published;
     course_store::CalendarState cal;
+    if (!store.calendarStatus(cal, published, error) || !store.collect(error)) return false;
     std::uint32_t source = 0;
     if (published) {
-        if (!ensureDraft(cal, source, error)) return false;
+        source = cal.draft_generation;
     } else {
         // A clean install: the imported course becomes the bootstrap draft.
         source = store.loadBootstrapGeneration();
@@ -1319,72 +1398,24 @@ static bool importCourseBody(const char* data, std::size_t size, std::string& er
 // NOT WIRED INTO THE HTTP HANDLERS ON PURPOSE. A template generation cannot be
 // executed until stage E loads the template cache at boot / Apply / Activate,
 // so the operational import (importCourseBody) keeps writing expanded days.
-static bool importCompactBody(const char* data, std::size_t size, std::string& error) {
+static bool importCompactBody(const char* data, const ScannedCourse& doc, std::string& error) {
     error.clear();
-    ScannedCourse doc;
-    if (!scanCourse(data, size, doc, error)) return false;
 
-    std::vector<bool> isReference(doc.days.size(), false);
-    std::vector<std::string> referenceName(doc.days.size());
+
     std::vector<const TemplateSlice*> used;
-    std::size_t uniqueEvents = 0;
-    for (std::size_t i = 0; i < doc.days.size(); ++i) {
-        bool reference = false;
-        std::string name;
-        Slice dayPayload;
-        if (!classifyDay(data, doc, i, reference, name, dayPayload, error)) return false;
-        isReference[i] = reference;
-        referenceName[i] = name;
-        if (!reference) continue;
-        bool seen = false;
-        for (std::size_t k = 0; k < used.size(); ++k) {
-            if (used[k]->name == name) {
-                seen = true;
-                break;
-            }
-        }
-        if (seen) continue;  // occurrences share one copy
-        const TemplateSlice* slice = nullptr;
-        for (std::size_t t = 0; t < doc.templates.size(); ++t) {
-            if (doc.templates[t].name == name) {
-                slice = &doc.templates[t];
-                break;
-            }
-        }
-        if (slice == nullptr) {
-            error = "day " + std::to_string(i) + ": unknown template: " + name;
-            return false;
-        }
-        if (used.size() >= course_store::CourseStore::kMaxTemplates) {
-            error = "too many templates";
-            return false;
-        }
-        // Bounded validation and counting: one event at a time.
-        std::vector<course::Event> events;
-        std::string parseError;
-        if (!course::parseEventArrayBounded(data + slice->body.begin, slice->body.length,
-                                            events, parseError)) {
-            error = "template " + slice->name + ": " + parseError;
-            return false;
-        }
-        uniqueEvents += events.size();
-        if (uniqueEvents > course_store::CourseStore::kMaxTemplateEvents) {
-            error = "too many template events";
-            return false;
-        }
-        used.push_back(slice);
-    }
+    if (!templateLimits(data,doc,used,error)) return false;
     if (used.empty()) {
         error = "course has no template references";
         return false;
     }
 
     course_store::CourseStore store;
-    const bool published = store.hasCalendar();
+    bool published;
     course_store::CalendarState cal;
+    if (!store.calendarStatus(cal, published, error) || !store.collect(error)) return false;
     std::uint32_t source = 0;
     if (published) {
-        if (!ensureDraft(cal, source, error)) return false;
+        source = cal.draft_generation;
     } else {
         source = store.loadBootstrapGeneration();
         if (source != 0 && !store.generationExists(source)) source = 0;
@@ -1396,50 +1427,56 @@ static bool importCompactBody(const char* data, std::size_t size, std::string& e
 
     // templates.json is streamed from the input buffer: no document copy, no
     // per-template Event vectors, nothing proportional to the course in RAM.
-    static const char kPrefix[] =
-        "{\"format\":\"gong-course-templates\",\"version\":1,\"templates\":{";
-    static const char kSuffix[] = "}}";
-    std::vector<std::string> headParts;
-    headParts.reserve(used.size());
-    std::vector<course_store::CourseStore::RawPart> parts;
-    parts.reserve(used.size() * 2 + 2);
-    course_store::CourseStore::RawPart prefixPart;
-    prefixPart.data = kPrefix;
-    prefixPart.size = sizeof(kPrefix) - 1;
-    parts.push_back(prefixPart);
-    for (std::size_t k = 0; k < used.size(); ++k) {
-        std::string head = "\"";
-        head += escapeJsonText(used[k]->name);
-        head += "\":";
-        headParts.push_back(head);
-        if (k > 0) {
-            course_store::CourseStore::RawPart comma;
-            comma.data = ",";
-            comma.size = 1;
-            parts.push_back(comma);
+    {
+        static const char kPrefix[] =
+            "{\"format\":\"gong-course-templates\",\"version\":1,\"templates\":{";
+        static const char kSuffix[] = "}}";
+        std::vector<std::string> headParts;
+        headParts.reserve(used.size());
+        std::vector<course_store::CourseStore::RawPart> parts;
+        parts.reserve(used.size() * 3 + 1);
+        course_store::CourseStore::RawPart prefixPart;
+        prefixPart.data = kPrefix;
+        prefixPart.size = sizeof(kPrefix) - 1;
+        parts.push_back(prefixPart);
+        for (std::size_t k = 0; k < used.size(); ++k) {
+            std::string head = "\"";
+            head += escapeJsonText(used[k]->name);
+            head += "\":";
+            headParts.push_back(head);
+            if (k > 0) {
+                course_store::CourseStore::RawPart comma;
+                comma.data = ",";
+                comma.size = 1;
+                parts.push_back(comma);
+            }
+            course_store::CourseStore::RawPart namePart;
+            namePart.data = headParts.back().data();
+            namePart.size = headParts.back().size();
+            parts.push_back(namePart);
+            course_store::CourseStore::RawPart bodyPart;
+            bodyPart.data = data + used[k]->body.begin;
+            bodyPart.size = used[k]->body.length;
+            parts.push_back(bodyPart);
         }
-        course_store::CourseStore::RawPart namePart;
-        namePart.data = headParts.back().data();
-        namePart.size = headParts.back().size();
-        parts.push_back(namePart);
-        course_store::CourseStore::RawPart bodyPart;
-        bodyPart.data = data + used[k]->body.begin;
-        bodyPart.size = used[k]->body.length;
-        parts.push_back(bodyPart);
-    }
-    course_store::CourseStore::RawPart suffixPart;
-    suffixPart.data = kSuffix;
-    suffixPart.size = sizeof(kSuffix) - 1;
-    parts.push_back(suffixPart);
+        course_store::CourseStore::RawPart suffixPart;
+        suffixPart.data = kSuffix;
+        suffixPart.size = sizeof(kSuffix) - 1;
+        parts.push_back(suffixPart);
 
-    if (!store.writeTemplatesParts(built, parts.data(), parts.size(), error)) {
-        store.deleteGeneration(built, ignored);
-        return false;
-    }
+        if (!store.writeTemplatesParts(built, parts.data(), parts.size(), error)) {
+            store.deleteGeneration(built, ignored);
+            return false;
+        }
+    } // release write fragments before loading the template cache
     for (std::size_t i = 0; i < doc.days.size(); ++i) {
         const std::uint8_t index = static_cast<std::uint8_t>(i);
-        if (isReference[i]) {
-            if (!store.putDayReference(built, index, referenceName[i], error)) {
+        bool reference = false;
+        std::string name;
+        Slice slice;
+        if (!classifyDay(data,doc,i,reference,name,slice,error)) return false;
+        if (reference) {
+            if (!store.putDayReference(built, index, name, error)) {
                 store.deleteGeneration(built, ignored);
                 return false;
             }
@@ -1474,7 +1511,7 @@ bool importCourseAuto(const char* data, std::size_t size, std::string& error) {
             std::string name;
             Slice payload;
             if (!classifyDay(data, doc, i, reference, name, payload, error)) return false;
-            if (reference) return importCompactBody(data, size, error);
+            if (reference) return importCompactBody(data, doc, error);
         }
         return importCourseBody(data, size, error);
     } catch (const std::bad_alloc&) {
@@ -1493,7 +1530,8 @@ bool importCourseAuto(const std::string& json, std::string& error) {
 bool importCourseCompact(const char* data, std::size_t size, std::string& error) {
     error.clear();
     try {
-        return importCompactBody(data, size, error);
+        ScannedCourse doc;
+        return scanCourse(data,size,doc,error) && importCompactBody(data,doc,error);
     } catch (const std::bad_alloc&) {
         error = "not enough memory to import this course";
         return false;
@@ -1511,7 +1549,7 @@ bool importCourse(const std::string& json, std::string& error) {
     return importCourse(json.data(), json.size(), error);
 }
 
-bool applyDraft(std::string& error) {
+bool applyDraft(std::string& error, std::uint32_t* committing) {
     error.clear();
     course_store::CourseStore store;
     if (!store.hasCalendar()) {
@@ -1537,6 +1575,7 @@ bool applyDraft(std::string& error) {
         next.course_length = meta.course_length;
         next.flags = course_store::kApplied;
         next.failure_count = 0;
+        if (committing) *committing = bootstrap;
         if (!store.saveCalendar(next, error)) return false;
         std::string ignored;
         if (!store.saveBootstrapGeneration(0, ignored)) {
@@ -1560,11 +1599,6 @@ bool applyDraft(std::string& error) {
         return false;
     }
 
-    // Reclaim whatever the previous Apply left behind before recording a new
-    // fallback generation.
-    std::string ignored;
-    store.reclaimPendingGeneration(ignored);
-
     course_store::CalendarState next = cal;
     next.active_generation = generation;
     next.draft_generation = generation;
@@ -1573,18 +1607,8 @@ bool applyDraft(std::string& error) {
     next.course_length = meta.course_length;
     next.flags = course_store::kApplied;
     next.failure_count = 0;
-    if (!store.saveCalendar(next, error)) return false;
-
-    if (cal.active_generation != generation) {
-        // Keep the replaced generation until the new active day loads.
-        if (!store.setPendingGeneration(cal.active_generation, ignored)) {
-            // Not fatal: the new generation is already published and valid.
-        }
-    }
-    if (cal.draft_generation != 0 && cal.draft_generation != cal.active_generation &&
-        cal.draft_generation != generation) {
-        store.deleteGeneration(cal.draft_generation, ignored);
-    }
+    if (committing) *committing = generation;
+    if (!store.publishGeneration(cal,next,error)) return false;
     error.clear();
     return true;
 }
@@ -1614,7 +1638,7 @@ bool discardDraft(std::string& error) {
     const std::uint32_t previous = cal.draft_generation;
     course_store::CalendarState next = cal;
     next.draft_generation = cal.active_generation;
-    if (!store.saveCalendar(next, error)) return false;
+    if (!publishPointer(store,next,cal,error)) return false;
     if (previous != 0 && previous != cal.active_generation) {
         std::string ignored;
         store.deleteGeneration(previous, ignored);

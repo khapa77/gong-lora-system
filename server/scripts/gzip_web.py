@@ -6,6 +6,7 @@
 # nothing). Runs as a PlatformIO pre-build script; output goes to web/gz/
 # (git-ignored) and is rewritten only when the source changes.
 import gzip
+import subprocess
 import os
 
 Import("env")  # noqa: F821 — injected by PlatformIO
@@ -33,3 +34,14 @@ def gzip_web():
 
 
 gzip_web()
+
+# Only the public revision is embedded, never a path, remote or environment.
+try:
+    build = globals()["env"]
+    root = build.get("PROJECT_DIR", ".")
+    rev = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=root).decode().strip()
+    if subprocess.call(["git", "diff", "--quiet", "HEAD", "--", "src", "web", "scripts"], cwd=root):
+        rev += "-dirty"
+    build.Append(CPPDEFINES=[("GONG_REV", build.StringifyMacro(rev))])
+except (OSError, subprocess.CalledProcessError):
+    pass

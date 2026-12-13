@@ -10,6 +10,10 @@ struct FsFaults {
     std::string renameErrorPath, removeErrorPath;
     int statError=0;
     std::string statErrorPath, directoryPath;
+    bool failMkdir=false;
+    size_t capacity=2424832;
+    unsigned reads=0;
+    std::function<void()> checkpoint;
     bool rootMissing=false;
     unsigned writes=0, removes=0, renames=0;
     std::function<void()> afterReadOpen;
@@ -44,7 +48,9 @@ public:
         if (!data_) return 0;
         ++host::fs().writes;
         if (host::fs().shortWrite && n) --n;
-        data_->append(reinterpret_cast<const char*>(p),n); return n;
+        data_->append(reinterpret_cast<const char*>(p),n);
+        if (host::fs().checkpoint) host::fs().checkpoint();
+        return n;
     }
     size_t print(const String& value) {
         return write(reinterpret_cast<const uint8_t*>(value.data()),value.size());
@@ -68,6 +74,7 @@ public:
             if (host::fs().failWrite && host::fs().matches(path)) return File();
             files[path].clear(); return File(&files[path]);
         }
+        ++host::fs().reads;
         if (host::fs().failRead && host::fs().matches(path)) return File();
         const auto it=files.find(path);
         if (it!=files.end() && host::fs().afterReadOpen) host::fs().afterReadOpen();
@@ -76,16 +83,22 @@ public:
     bool remove(const char* path) {
         ++host::fs().removes;
         if (host::fs().removeErrorPath==path) return false;
-        return host::files().erase(path)!=0;
+        const bool removed=host::files().erase(path)!=0;
+        if (removed && host::fs().checkpoint) host::fs().checkpoint();
+        return removed;
     }
     bool rename(const char* from,const char* to) {
         ++host::fs().renames;
         if (host::fs().renameErrorPath==from) return false;
         auto& files=host::files(); const auto it=files.find(from);
         if (it==files.end()) return false;
-        files[to]=std::move(it->second); files.erase(it); return true;
+        files[to]=std::move(it->second); files.erase(it);
+        if (host::fs().checkpoint) host::fs().checkpoint();
+        return true;
     }
-    bool mkdir(const char* /*path*/) { return true; }
+    size_t totalBytes() const { return host::fs().capacity; }
+    size_t usedBytes() const { size_t n=0; for (auto& p:host::files()) n+=p.second.size(); return n; }
+    bool mkdir(const char* /*path*/) { return !host::fs().failMkdir; }
     bool rmdir(const char* /*path*/) { return true; }
 };
 static HostLittleFS LittleFS;

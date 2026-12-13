@@ -30,7 +30,9 @@ static const char* reasonName(esp_reset_reason_t r, bool& crash) {
 }
 
 void sys_setup() {
-    stateMtx = xSemaphoreCreateRecursiveMutex();
+    static StaticSemaphore_t storage;
+    stateMtx = xSemaphoreCreateRecursiveMutexStatic(&storage);
+    if (!stateMtx) abort();  // never run without mutual exclusion
 
     // Core dump стирается при каждой загрузке (main.cpp), логи живут в RAM —
     // без этого утром было не узнать, что ночью плата падала.

@@ -8,7 +8,7 @@
 
 void    mp3_setup();
 void    mp3_loop();
-void    mp3_startAudioTask();
+bool    mp3_startAudioTask();
 
 // track=1 → /0001.mp3, track=2 → /0002.mp3
 bool    mp3_play(uint8_t track, uint8_t loops = 1);  // false — файла нет/декодер не стартовал

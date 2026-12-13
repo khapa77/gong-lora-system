@@ -38,6 +38,7 @@ enum CalendarFlag : std::uint8_t {
 };
 
 struct CalendarState {
+    std::uint32_t backup_generation = 0;
     std::uint32_t active_generation;
     std::uint32_t draft_generation;
     std::uint32_t activation_date;  // YYYYMMDD, 0 when not activated
@@ -82,6 +83,7 @@ public:
     bool hasCalendar();
     bool loadCalendar(CalendarState& out, std::string& error);
     bool saveCalendar(const CalendarState& state, std::string& error);
+    bool publishGeneration(const CalendarState& prior, CalendarState& next, std::string& error);
 
     bool loadMeta(std::uint32_t generation, CourseMeta& out, std::string& error);
     bool loadDay(std::uint32_t generation, std::uint8_t day, course::Day& out,
@@ -143,6 +145,9 @@ public:
 
     // Repairs interrupted file replacements and removes stale .tmp/.bak files.
     bool recover(std::string& error);
+    bool collect(std::string& error);
+    int generationCount();
+    bool calendarStatus(CalendarState& state, bool& present, std::string& error);
 
     // ── Template set (stage A) ────────────────────────────────────────────
     // The unique templates of one generation, stored once in templates.json.

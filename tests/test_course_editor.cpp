@@ -1815,6 +1815,24 @@ void testTemplateValidationFitsDeviceHeap() {
     check(inspection.length == 47, "validation length");
     check(inspection.events == 1504, "validation event count");
     check(peak < 32 * 1024, "validation peak is still too high for the device");
+    host::heapBudgetReset(0);
+    const bool imported=course_editor::importCourseAuto(doc,error);
+    const auto importPeak=host::heapBudget().peak;
+    std::cout << "  validation=" << peak << " import=" << importPeak << " bytes\n";
+    check(imported,"256 events import");
+    doc.insert(doc.find("{",doc.find("templates"))+1,
+               "\"extra\":[{\"hour\":3,\"min\":4,\"track\":1}],");
+    doc.replace(doc.rfind("\"t0\""),4,"\"extra\"");
+    check(!course_editor::inspectCourse(doc,inspection,error) && error=="too many template events", "D05 reject 257 events");
+    course_store::CourseStore store;
+    host::heapBudgetReset(0);
+    for (unsigned g=10000;g<10100;++g) {
+        store.deleteGeneration(g,error);
+        host::nvs().trace.clear();
+    }
+    const auto retained=host::heapBudget().used;
+    std::cout << "  revision retention=" << retained << "\n";
+    check(retained < 2048,"D08 bounded revision memory");
 #endif
 }
 

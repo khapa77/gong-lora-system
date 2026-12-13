@@ -37,7 +37,7 @@ void   relay_loop();     // каждый проход controlTask
 // фактического старта).
 // outTag (необязательный) — уникальный тег запроса: по нему расписание
 // отличает старт ИМЕННО этого гонга от чужого (кнопка/веб).
-bool   relay_play(uint8_t track, uint8_t vol, uint8_t loop, uint32_t* outTag = nullptr);
+bool   relay_play(uint8_t track, uint8_t vol, uint8_t loop, uint32_t* outTag = nullptr, bool scheduled = true);
 void   relay_stop();     // стоп звука + отмена отложенного старта
 
 // Предвключение (только AUTO): включить реле за msUntilGong до гонга, чтобы к

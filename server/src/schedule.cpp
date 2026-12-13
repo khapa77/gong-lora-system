@@ -67,7 +67,7 @@ static bool courseSuspended = false;
 // sys_lock section. The control task must not fire, suspend or advance the old
 // schedule in that window: it would write the stale RAM calendar over the newly
 // published generation.
-static volatile bool courseApplyInProgress = false;
+static bool courseApplyInProgress = false;
 static bool courseDayValid = false;
 static uint8_t courseDay = 0;
 static uint8_t courseLength = 0;
@@ -220,7 +220,10 @@ static bool courseLoadDay(uint8_t day, course::Day& out) {
 
 // Replaces the live RAM schedule with one course day. Filesystem I/O happens
 // before the lock; only the RAM swap is locked.
+static bool tomorrowCached = false;
+static long tomorrowSec = -1;
 static bool coursePublishDay(uint8_t day, bool allowCalls) {
+    tomorrowCached = false;
     course::Day d;
     if (!courseLoadDay(day, d)) return false;
     if (d.events.size() > MAX_SCHEDULES) return false;
@@ -263,14 +266,14 @@ static void courseSuspend(const char* why) {
         // Apply has already replaced in NVS.
         course_store::CalendarState fresh;
         std::string freshErr;
-        if (courseStore.loadCalendar(fresh, freshErr) &&
+        if (!courseStore.loadCalendar(fresh, freshErr) ||
             fresh.active_generation != courseCal.active_generation) {
             logPrintf("[COURSE] suspend skipped: RAM generation %u, stored %u\n",
                       (unsigned)courseCal.active_generation,
                       (unsigned)fresh.active_generation);
             return;
         }
-        course_store::CalendarState next = courseCal;
+        course_store::CalendarState next = fresh;
         // APPLIED stays set: the course is still published, just not running.
         next.flags = static_cast<uint8_t>(
             (next.flags & course_store::kApplied) | course_store::kSuspended);
@@ -278,7 +281,8 @@ static void courseSuspend(const char* why) {
         // ringing until the operator (or the boot retry) restores it.
         next.failure_count = 0;
         std::string err;
-        if (!courseStore.saveCalendar(next, err)) {
+        if ((next.flags != fresh.flags || next.failure_count != fresh.failure_count) &&
+            !courseStore.saveCalendar(next, err)) {
             logPrintf("[COURSE] save suspended state failed: %s\n", err.c_str());
         } else {
             courseCal = next;
@@ -314,6 +318,7 @@ static bool courseSaveActiveEntries() {
         logPrintf("[COURSE] save day %u failed: %s\n", (unsigned)courseDay, err.c_str());
         return false;
     }
+    tomorrowCached = false;
     schedPendingSave = false;
     return true;
 }
@@ -326,7 +331,7 @@ static void courseAdvance() {
     if (courseCal.flags & course_store::kSuspended) return;
     course::Date today;
     uint8_t day = 0;
-    if (!courseComputeToday(today, day)) return;
+    if (!courseComputeToday(today, day)) { courseSuspend("invalid calendar date"); return; }
     if (courseDayValid && day == courseDay) {
         courseTransitionPending = false;
         return;
@@ -337,6 +342,7 @@ static void courseAdvance() {
         courseTransitionPending = true;
         return;
     }
+    if (schedPendingSave) { courseTransitionPending = true; return; }
     courseTransitionPending = false;
     if (!coursePublishDay(day, true)) courseSuspend("cannot load next day");
 }
@@ -367,7 +373,15 @@ static bool courseLegacyConfirmedAbsent() {
 }
 
 static bool courseTryBoot() {
-    if (!courseStore.hasCalendar()) {
+    course_store::CalendarState snapshot;
+    bool present;
+    std::string probeError;
+    if (!courseStore.calendarStatus(snapshot, present, probeError)) {
+        courseMode = courseSuspended = true;
+        courseRunning = false;
+        return true;
+    }
+    if (!present) {
         // Fresh device: publish the reference course so the editor has a
         // course to show. Installations that still have any legacy schedule
         // file, or whose filesystem cannot confirm their absence, keep the
@@ -406,6 +420,11 @@ static bool courseTryBoot() {
         courseLastFire = lf;
         courseLastFireValid = true;
     }
+    if (!courseStore.recover(err)) {
+        courseSuspend("storage recovery failed");
+        return true;
+    }
+    if (!courseStore.collect(err)) logPrintf("[COURSE] storage: %s\n", err.c_str());
     if (cal.flags & course_store::kRunning) {
         course::Date today;
         uint8_t day = 0;
@@ -447,7 +466,7 @@ static bool courseActivate(uint8_t day) {
     // Also cancels a relay warm-up that belonged to the previous day: its
     // pending track must never fire after the day has been switched.
     relay_stop();
-    if (schedPendingSave) courseSaveActiveEntries();
+    if (schedPendingSave && !courseSaveActiveEntries()) return false;
     std::string err;
     // The generation must resolve completely through its OWN template set
     // before any day is bound.
@@ -479,7 +498,7 @@ static bool courseActivate(uint8_t day) {
         executionRunning = false;
         return false;
     }
-    course_store::CalendarState next = courseCal;
+    course_store::CalendarState next = fresh;
     next.day_index = day;
     next.activation_date = courseDateNumber(today);
     next.course_length = courseLength;
@@ -491,7 +510,6 @@ static bool courseActivate(uint8_t day) {
         return false;
     }
     courseCal = next;
-    courseLastFireValid = false;
     if (!coursePublishDay(day, false)) {
         courseSuspend("cannot publish selected day");
         return false;
@@ -532,10 +550,7 @@ static bool courseRecoveryCheck() {
         logPrintf("[COURSE] recovery: templates unavailable: %s\n", err.c_str());
         return false;
     }
-    if (!courseStore.validateGeneration(cal.active_generation, cal.course_length, err)) {
-        logPrintf("[COURSE] recovery: generation invalid: %s\n", err.c_str());
-        return false;
-    }
+    // Both boot and explicit Retry have already validated via recover().
     courseMode = true;
     courseCal = cal;
     courseGeneration = cal.active_generation;
@@ -553,8 +568,9 @@ static bool courseRecoveryCheck() {
     course_store::CalendarState next = cal;
     next.flags = static_cast<uint8_t>(course_store::kApplied | course_store::kRunning);
     next.failure_count = 0;
-    next.day_index = day;
-    if (!courseStore.saveCalendar(next, err)) {
+    // day_index belongs to activation_date, not to the date of this retry.
+    if ((next.flags != cal.flags || next.failure_count != cal.failure_count) &&
+        !courseStore.saveCalendar(next, err)) {
         logPrintf("[COURSE] recovery: cannot save RUNNING: %s\n", err.c_str());
         return false;
     }
@@ -592,6 +608,7 @@ static bool courseDayAddEvent(uint8_t day, uint8_t h, uint8_t m, const String& d
     e.description = std::string(desc.c_str());
     d.events.push_back(e);
     std::string err;
+    tomorrowCached = false;
     return courseStore.saveDayAtomic(courseGeneration, day, d, err);
 }
 
@@ -613,7 +630,8 @@ static bool courseDayEditEvent(uint8_t day, uint32_t id, uint8_t h, uint8_t m,
         d.events[i].enabled = enabled;
         d.events[i].description = std::string(desc.c_str());
         std::string err;
-        return courseStore.saveDayAtomic(courseGeneration, day, d, err);
+        tomorrowCached = false;
+    return courseStore.saveDayAtomic(courseGeneration, day, d, err);
     }
     return false;
 }
@@ -626,7 +644,8 @@ static bool courseDayDeleteEvent(uint8_t day, uint32_t id) {
         if (d.events[i].id != id) continue;
         d.events.erase(d.events.begin() + i);
         std::string err;
-        return courseStore.saveDayAtomic(courseGeneration, day, d, err);
+        tomorrowCached = false;
+    return courseStore.saveDayAtomic(courseGeneration, day, d, err);
     }
     return false;
 }
@@ -914,6 +933,10 @@ static void doFire(const ScheduleEntry& e, const char* why) {
     lastFiredKey    = e.hour * 60 + e.minute;
     lastFiredMillis = millis();
     const time_t now = time(nullptr);
+    if (!started && (!tag || relay_pendingTag() != tag)) {
+        logPrintf("[SCHED] audio start failed\n");
+        return;
+    }
     if (!started) {
         // Реле ещё греется: звук начнётся через preMs. Идентичность запоминаем,
         // persisted watermark — только после старта.
@@ -1030,7 +1053,7 @@ void sched_setup() {
 // the answer is recomputed from the live entries and the live clock on every
 // call. Nothing is scheduled or cached here.
 // -------------------------------------------------------
-long sched_msToNext() {
+static long nextDelay(bool allowRead) {
     // While the midnight switch is deferred (a track is still playing), the old
     // day's schedule will not execute — pre-warming for it is pointless.
     if (courseMode && courseTransitionPending) return -1;
@@ -1058,6 +1081,8 @@ long sched_msToNext() {
     // теряется на стыке (иначе 00:00 последнего→нулевого дня не прогревалась).
     if (courseLength == 0) return -1;
     const uint8_t nextDay = (uint8_t)((courseDay + 1) % courseLength);
+    if (tomorrowCached) return tomorrowSec < 0 ? -1 : (86400L - nowSec + tomorrowSec) * 1000L;
+    if (!allowRead) return -1;
     course::Day d2;
     if (!courseLoadDay(nextDay, d2)) return -1;
     long bestTomorrow = -1;
@@ -1068,6 +1093,8 @@ long sched_msToNext() {
         const long d = (86400L - nowSec) + sec;
         if (d > 0 && (bestTomorrow < 0 || d < bestTomorrow)) bestTomorrow = d;
     }
+    tomorrowSec = bestTomorrow < 0 ? -1 : bestTomorrow - (86400L - nowSec);
+    tomorrowCached = true;
     return bestTomorrow < 0 ? -1 : bestTomorrow * 1000L;
 }
 
@@ -1076,6 +1103,25 @@ long sched_msToNext() {
 // Time comes from NTP when STA has internet, else DS3231, else a manual set
 // in the web UI — see timesync.h.
 // -------------------------------------------------------
+long sched_msToNext() { return nextDelay(true); }
+
+// Caller holds sys_lock. Never open a file or change the next-day cache here.
+void sched_diagnostics(JsonObject out) {
+    out["running"] = schedulerReady() && !courseTransitionPending;
+    out["suspended"] = courseSuspended;
+    out["pending"] = schedPendingSave;
+    if (courseMode && courseGeneration) {
+        out["active"] = courseGeneration;
+        if (courseCal.backup_generation) out["backup"] = courseCal.backup_generation;
+        if (courseDayValid) out["day"] = courseDay;
+        out["days"] = courseLength;
+    }
+    const uint32_t last = courseMode ? (courseLastFireValid ? courseLastFire.timestamp : 0) : lastFireTs;
+    if (last) out["last"] = last;
+    const long delayMs = nextDelay(false);
+    if (delayMs > 0) out["next"] = uint32_t(time(nullptr) + delayMs/1000);
+}
+
 void sched_check() {
     // Apply is publishing a new generation: do not touch course state meanwhile.
     if (courseApplyInProgress) return;
@@ -1448,7 +1494,7 @@ bool sched_activateDay(uint8_t day) {
 
 int  sched_getActiveDay() { return activeDay; }
 bool sched_hasError() {
-    if (courseMode) return courseSuspended || scheduleFileState != ScheduleFileState::Ready;
+    if (courseMode) return courseSuspended || (courseTransitionPending && schedPendingSave) || scheduleFileState != ScheduleFileState::Ready;
     return scheduleFileState != ScheduleFileState::Ready || activeStore.status() != active_day::Status::Ready;
 }
 uint8_t sched_dayCount() { return courseMode ? courseLength : (uint8_t)DAY_COUNT; }
@@ -1808,7 +1854,23 @@ String sched_courseJSON() {
 // Manual recovery of a SUSPENDED course. There is no alternative schedule:
 // this only re-validates the published course and rebinds the current day.
 // -------------------------------------------------------
-bool sched_courseRetry() { return courseRecoveryCheck(); }
+bool sched_courseRetry() {
+    // HTTP has one writer. While stopped, controlTask cannot advance the
+    // calendar. Recover files and validate the full course outside sys_lock.
+    sys_lock();
+    const uint32_t expected = courseGeneration;
+    const bool allowed = courseMode && courseSuspended && !courseRunning &&
+                         !schedPendingSave && !courseApplyInProgress;
+    sys_unlock();
+    if (!allowed) return false;
+    std::string err;
+    if (!courseStore.recover(err)) return false;
+    sys_lock();
+    struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+    if (courseGeneration != expected || !courseSuspended || schedPendingSave ||
+        courseApplyInProgress || courseRunning) return false;
+    return courseRecoveryCheck();
+}
 
 // -------------------------------------------------------
 // Course editor facade (stage 5). Draft edits never touch the live scheduler;
@@ -1827,19 +1889,15 @@ static bool courseFail(const std::string& err) {
 // the in-RAM copy so a later suspend/activation cannot write back a stale
 // pointer.
 static bool courseReloadCalendar() {
-    if (!courseStore.hasCalendar()) return true;
     course_store::CalendarState cal;
     std::string err;
-    // A calendar read is one short NVS blob, so it is taken under the lock
-    // together with the RAM update: the control task cannot slip a suspend
-    // between the read and the assignment and be overwritten here.
-    bool loaded = false;
+    bool present;
     sys_lock();
-    loaded = courseStore.loadCalendar(cal, err);
-    if (loaded) courseCal = cal;
-    sys_unlock();
-    if (!loaded) logPrintf("[COURSE] calendar reload failed: %s\n", err.c_str());
-    return loaded;
+    struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+    if (!courseStore.calendarStatus(cal,present,err) || (!present && courseMode))
+        return courseFail("calendar reload failed");
+    if (present) courseCal = cal;
+    return true;
 }
 
 bool sched_courseInfoJSON(String& out) {
@@ -1890,48 +1948,42 @@ bool sched_courseDraftSaveDay(uint8_t day, const String& json) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::saveDay(day, json.c_str(), err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseDraftClearDay(uint8_t day) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::clearDay(day, err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseInsertDay(uint8_t day, bool copyEvents) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::insertDay(day, copyEvents, err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseDeleteDay(uint8_t day) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::deleteDay(day, err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_coursePreset(uint8_t days) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::setPreset(days, err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseRename(const String& name) {
     schedCourseError = "";
     std::string err;
     if (!course_editor::renameCourse(name.c_str(), err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseImport(const String& json) {
@@ -1942,45 +1994,43 @@ bool sched_courseImport(const String& json) {
     if (!course_editor::importCourseAuto(json.c_str(), json.length(), err)) {
         return courseFail(err);
     }
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseDiscardDraft() {
     schedCourseError = "";
     std::string err;
     if (!course_editor::discardDraft(err)) return courseFail(err);
-    courseReloadCalendar();
-    return true;
+    return courseReloadCalendar();
 }
 
 bool sched_courseApply() {
     schedCourseError = "";
     std::string err;
-    courseApplyInProgress = true;
-    bool applied = false;
-    try {
-        applied = course_editor::applyDraft(err);
-    } catch (const std::exception& ex) {
-        // An allocation failure must not leave the flag set: that would stop the
-        // whole scheduler until reboot.
-        courseApplyInProgress = false;
-        return courseFail(std::string("draft apply failed: ") + ex.what());
-    } catch (...) {
-        courseApplyInProgress = false;
-        return courseFail("draft apply failed (unknown exception)");
-    }
-    if (!applied) {
-        courseApplyInProgress = false;
-        return courseFail(err);
-    }
-
-    // Generation that applyDraft() has just published: the RAM copy must match it
-    // exactly, otherwise a stale calendar would be presented as applied.
-    course_editor::Info appliedInfo;
-    std::string infoErr;
     uint32_t expectedGeneration = 0;
-    if (course_editor::info(appliedInfo, infoErr)) expectedGeneration = appliedInfo.activeGeneration;
+    sys_lock();
+    if (schedPendingSave || courseApplyInProgress) {
+        sys_unlock();
+        return courseFail("unsaved edits or apply in progress");
+    }
+    courseApplyInProgress = true;
+    sys_unlock();
+    struct ApplyGuard {
+        uint32_t& target;
+        bool complete = false;
+        explicit ApplyGuard(uint32_t& id) : target(id) {}
+        ~ApplyGuard() {
+            sys_lock();
+            if (!complete && target) {
+                relay_stop();
+                courseRunning = executionRunning = courseDayValid = false;
+                courseSuspended = courseMode = true;
+            }
+            courseApplyInProgress = false;
+            sys_unlock();
+        }
+    } guard(expectedGeneration);
+    if (!course_editor::applyDraft(err, &expectedGeneration)) return courseFail(err);
     // Apply replaces the calendar binding with APPLIED: no day is bound and
     // nothing may ring until an explicit Activate. The whole switch — stop (which
     // also cancels an armed warm-up), calendar reload and RAM publication — is
@@ -1988,55 +2038,28 @@ bool sched_courseApply() {
     // between the stop and `courseRunning=false` and arm a gong from the old
     // schedule, which would then start after Apply. courseReloadCalendar() takes
     // the same recursive mutex, so the NVS read stays inside this section.
-    sys_lock();
-    relay_stop();
-    // Explicit load instead of courseReloadCalendar(): the latter returns early
-    // (success) when hasCalendar() itself fails, which would mask a broken NVS.
-    course_store::CalendarState cal;
-    std::string reloadErr;
-    bool reloaded = false;
-    try {
-        reloaded = courseStore.loadCalendar(cal, reloadErr);
-    } catch (...) {
-        reloaded = false;
-        reloadErr = "exception while reading the calendar";
+    {
+        sys_lock();
+        struct Unlock { ~Unlock() { sys_unlock(); } } unlock;
+        relay_stop();
+        course_store::CalendarState cal;
+        if (!courseStore.loadCalendar(cal, err) || cal.active_generation != expectedGeneration)
+            return courseFail("calendar reload failed after publication");
+        courseCal = cal;
+        courseMode = true;
+        waitingForCourse = false;
+        if (courseGeneration != expectedGeneration) courseLastFireValid = false;
+        courseGeneration = expectedGeneration;
+        courseLength = cal.course_length;
+        courseRunning = executionRunning = courseSuspended = false;
+        courseDayValid = courseTransitionPending = false;
+        scheduleFileState = ScheduleFileState::Ready;
+        count = 0;
+        for (unsigned i = 0; i < MAX_SCHEDULES; ++i) entries[i] = ScheduleEntry{};
+        activeDay = -1;
+        activeDate = "";
+        guard.complete = true;
     }
-    if (reloaded && cal.active_generation != expectedGeneration) {
-        logPrintf("[COURSE] apply: published generation %u but read back %u\n",
-                  (unsigned)expectedGeneration, (unsigned)cal.active_generation);
-        reloaded = false;
-        reloadErr = "generation mismatch after publish";
-    }
-    if (reloaded) courseCal = cal;
-    if (!reloaded) {
-        // The new generation is published in NVS but cannot be read back: do not
-        // claim success and do not publish a stale RAM copy as if it were applied.
-        courseRunning = false;
-        executionRunning = false;
-        courseSuspended = true;
-        courseDayValid = false;
-        sys_unlock();
-        courseApplyInProgress = false;
-        return courseFail(std::string("applied, but the calendar could not be reloaded (") +
-                          reloadErr + ") — reboot required");
-    }
-    courseMode = true;
-    waitingForCourse = false;
-    courseLastFireValid = false;   // нового поколения ещё нет в NVS
-    courseGeneration = courseCal.active_generation;
-    courseLength = courseCal.course_length;
-    courseRunning = false;
-    courseSuspended = false;
-    courseDayValid = false;
-    courseTransitionPending = false;
-    executionRunning = false;
-    scheduleFileState = ScheduleFileState::Ready;
-    count = 0;
-    for (unsigned i = 0; i < MAX_SCHEDULES; ++i) entries[i] = ScheduleEntry{};
-    activeDay = -1;
-    activeDate = "";
-    sys_unlock();
-    courseApplyInProgress = false;
     // Preload: the operator may Activate immediately. A failure here is not
     // fatal for Apply (the course is published), but Activate and boot will
     // refuse to run until the set can be loaded.
@@ -2080,5 +2103,6 @@ bool sched_courseExportNext(String& chunk, bool& done) {
     std::string err;
     if (!course_editor::nextExportChunk(part, done, err)) return courseFail(err);
     chunk = part.c_str();
+    if (chunk.length() != part.size()) { done=false; return courseFail("export allocation failed"); }
     return true;
 }

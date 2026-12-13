@@ -1235,8 +1235,229 @@ static void test_deferred_cancelled_by_event_edit() {
     check(audioCalls == 0, "cancelled gong never rings");
 }
 
+static void test_storage_faults() {
+    freshEnvironment();
+    host::clock() = atDate(2026, 11, 22, 3, 0);
+    check(applyCourse(makeCourse(14)), "seed");
+    sched_setup();
+    check(sched_activateDay(0), "activate");
+    std::string err;
+    const auto base = "/course/g" + std::to_string(courseGeneration) + "/d00";
+    check(LittleFS.rename((base+".json").c_str(), (base+".bak").c_str()), "cut");
+    reboot();
+    check(courseRunning && count==1, "D01 boot backup");
+    host::files()["/course/pending_gen"]=std::to_string(courseGeneration)+"\n";
+    courseStore.reclaimPendingGeneration(err);
+    check(host::files().count(base+".json"), "D04 protected active");
+    host::files()["/course/g88/d00.json"]="test";
+    host::fs().removeErrorPath="/course/g88/d00.json";
+    check(!courseStore.deleteGeneration(88,err), "D06 remove failure");
+    host::fs().failMkdir=true;
+    uint32_t g=0;
+    check(!courseStore.createGeneration(g,err), "D07 mkdir failure");
+    host::fs().failMkdir=false;
+    host::fs().capacity=0;
+    check(!courseStore.createGeneration(g,err), "full filesystem");
+}
+
+static void test_transaction_cuts() {
+    freshEnvironment();
+    host::clock() = atDate(2026, 11, 22, 3, 0);
+    check(applyCourse(makeCourse(14)), "seed");
+    sched_setup();
+    check(sched_activateDay(0), "activate");
+    const auto original=courseGeneration;
+    const auto json=courseJsonV2(3);
+    const auto originalFiles=host::files();
+    const auto originalNvs=host::nvs();
+    for (unsigned edge=0;edge<2;++edge) {
+        for (auto fault : {host::Action::CutBefore,host::Action::CutAfter}) {
+            host::files()=originalFiles;
+            host::nvs()=originalNvs;
+            reboot();
+            host::nvs().inject("commit","course_state",fault,edge);
+            std::string why;
+            try {
+                if (course_editor::importCourseAuto(json,why)) course_editor::applyDraft(why);
+            } catch (const host::PowerCut&) {}
+            check(!host::nvs().fault.armed,"NVS cut reached");
+            host::nvs().reboot();
+            reboot();
+            const bool switched=edge==1 && fault==host::Action::CutAfter;
+            check(switched ? (!courseRunning && courseCal.backup_generation==original) :
+                  (courseRunning && courseGeneration==original),"NVS cut preserves consistent state");
+        }
+    }
+    host::files()=originalFiles;
+    host::nvs()=originalNvs;
+    reboot();
+    std::string err;
+    using Snapshot=std::pair<std::map<std::string,std::string>,host::NvsModel>;
+    std::vector<Snapshot> cuts;
+    host::fs().checkpoint=[&](){ cuts.emplace_back(host::files(),host::nvs()); };
+    check(course_editor::importCourseAuto(json,err), "import");
+    cuts.emplace_back(host::files(),host::nvs());
+    check(course_editor::applyDraft(err), "switch");
+    host::fs().checkpoint=nullptr;
+    cuts.emplace_back(host::files(),host::nvs());
+    for (auto& cut:cuts) {
+        host::files()=cut.first;
+        host::nvs()=cut.second;
+        host::nvs().reboot();
+        reboot();
+        check(courseGeneration==original ? courseRunning && courseLength==14 :
+              !courseRunning && courseLength==3 && courseCal.backup_generation==original,
+              "consistent recovery");
+        check(courseStore.validateGeneration(original,14,err), "old course intact");
+    }
+    for (int i=0;i<100;++i) {
+        if (!course_editor::importCourseAuto(json,err) || !course_editor::applyDraft(err) ||
+            courseStore.generationCount()>2) { check(false,("100 imports: "+err).c_str()); return; }
+        host::nvs().trace.clear();
+    }
+    check(courseStore.generationCount()==2,"active and backup");
+}
+
+static void test_boundary_faults() {
+    freshEnvironment();
+    host::clock() = atDate(2026, 11, 22, 3, 0);
+    check(applyCourse(makeCourse(14)), "seed");
+    sched_setup();
+    check(sched_activateDay(0), "activate");
+    host::clock()=atDate(2026,11,21,4,0);
+    sched_check();
+    check(audioCalls==0 && courseSuspended,"D03 no early trigger");
+    freshEnvironment();
+    host::clock() = atDate(2026, 11, 22, 3, 0);
+    check(applyCourse(makeCourse(14)), "seed");
+    sched_setup();
+    check(sched_activateDay(0), "activate");
+    host::fs().failWrite=true;
+    check(sched_addToDay(0,5,30,String("added"),1,1,10),"RAM edit");
+    host::clock()=atDate(2026,11,23,3,0);
+    sched_check();
+    host::fs().failWrite=false;
+    sched_check();
+    course::Day old;
+    std::string err;
+    check(courseStore.loadDay(courseGeneration,0,old,err) && old.events.size()==2 && activeDay==1,"D02 edit persisted");
+    host::clock()=atDate(2026,11,23,9,0);
+    (void)sched_msToNext();
+    auto reads=host::fs().reads;
+    (void)sched_msToNext();
+    check(host::fs().reads==reads,"D10 stable tomorrow");
+    onScheduleTrigger=[](uint8_t,uint8_t,uint8_t,uint32_t* tag)->bool{ *tag=99; return false; };
+    host::clock()=atDate(2026,11,24,4,0);
+    sched_check();
+    check(!deferred.active,"D09 refused not queued");
+}
+
+static void test_full_cycle() {
+    freshEnvironment();
+    const time_t start=atDate(2028,2,1,0,0);
+    host::clock()=start;
+    check(applyCourse(makeCourse(47)),"47 days");
+    sched_setup();
+    check(sched_activateDay(0),"activate leap year");
+    for (int minute=0;minute<47*1440;++minute) {
+        host::clock()=start+60*minute;
+        host::ticks()+=60000;
+        sched_check();
+        sched_check();
+        if (activeDay!=minute/1440 || audioCalls!=unsigned(minute/1440+(minute%1440>=240))) {
+            check(false,"unexpected event/day in 47 day course"); return;
+        }
+    }
+    check(audioCalls==47,"exactly 47 starts");
+    host::clock()+=60;
+    sched_check();
+    check(activeDay==0 && audioCalls==47,"wrap without catchup");
+    for (int i=0;i<100;++i) if (!sched_activateDay(i%47)) { check(false,"100 activations");return; }
+    for (int i=0;i<1000;++i) {
+        if (!sched_edit(1,5,i%60,String("stress"),1,1,true,10) || schedPendingSave) {
+            check(false,"1000 edits"); return;
+        }
+    }
+    check(count==1 && entries[0].minute==39,"last edit");
+}
+
+static void test_recovery_anchor() {
+    freshEnvironment();
+    host::clock()=atDate(2026,12,31,12,0);
+    check(applyCourse(makeCourse(14)),"new year seed");
+    sched_setup();
+    check(sched_activateDay(0),"new year activate");
+    courseSuspend("test");
+    host::clock()=atDate(2027,1,2,12,0);
+    reboot();
+    check(activeDay==2 && audioCalls==0,"recover after two days without catchup");
+    sched_check();
+    check(activeDay==2,"do not advance twice after recovery");
+    reboot();
+    check(activeDay==2,"stable after second reboot");
+    std::string base="/course/g"+std::to_string(courseGeneration)+"/d02";
+    host::files()[base+".bak"]=host::files()[base+".json"];
+    host::fs().failRead=true;
+    host::fs().path=base+".json";
+    std::string err;
+    check(!courseStore.recover(err) && host::files().count(base+".bak"),"read failure must not replace file");
+    host::fs().failRead=false;
+    host::nvs().inject("open","gong",host::Action::ErrorBefore);
+    course_store::CalendarState s;
+    bool present;
+    check(!courseStore.calendarStatus(s,present,err),"uncertain calendar is not empty");
+}
+
+static void test_review_guardrails() {
+    freshEnvironment();
+    host::clock()=atDate(2026,12,31,12,0);
+    check(applyCourse(makeCourse(14)),"guard seed");
+    sched_setup();
+    check(sched_activateDay(0),"guard activate");
+    check(!sched_courseRetry(),"retry must reject RUNNING");
+    courseSuspend("test");
+    check(sched_courseRetry() && courseRunning,"retry from suspended");
+    std::string error;
+    uint32_t orphan=0;
+    check(courseStore.createGeneration(orphan,error),"unfinished candidate");
+    const auto active=courseGeneration;
+    host::files()["/course/g"+std::to_string(active)+"/d00.json"]="broken";
+    reboot();
+    check(courseSuspended,"broken course suspended");
+    check(course_editor::importCourseAuto(courseJsonV2(2),error),"repair import despite deferred GC");
+    check(courseStore.generationExists(active),"unreadable generation preserved during import");
+    check(sched_courseApply() && !sched_isRunning(),"repaired course published but not activated");
+}
+
+static void test_calendar_race() {
+    freshEnvironment();
+    host::clock() = atDate(2026, 11, 22, 3, 0);
+    check(applyCourse(makeCourse(14)), "seed");
+    sched_setup();
+    check(sched_activateDay(0), "activate");
+    std::string err;
+    bool interrupted=false;
+    host::fs().checkpoint=[&](){
+        if (!interrupted) { interrupted=true; courseSuspend("test"); }
+    };
+    check(course_editor::importCourseAuto(courseJsonV2(3),err),"import during suspend");
+    host::fs().checkpoint=nullptr;
+    course_store::CalendarState state;
+    check(readCalendar(state) && (state.flags & course_store::kSuspended),"R01 keep suspension");
+    host::nvs().inject("commit","course_state",host::Action::ErrorDurable);
+    check(!sched_courseApply() && !courseApplyInProgress,"uncertain apply");
+    check(!sched_isRunning(),"no stale calendar");
+}
+
 int main() {
     TestCase tests[] = {
+        {"review_guardrails", test_review_guardrails},
+        {"recovery_anchor", test_recovery_anchor},
+        {"calendar_race", test_calendar_race},
+        {"full_cycle", test_full_cycle},
+        {"boundary_faults", test_boundary_faults},
+        {"transaction_cuts", test_transaction_cuts},
+        {"storage_faults", test_storage_faults},
         {"boot_applied_no_calls", test_boot_applied_no_calls},
         {"activate_day0_running", test_activate_day0_running},
         {"midnight_advance_day1", test_midnight_advance_day1},

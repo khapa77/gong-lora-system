@@ -94,7 +94,9 @@ void mp3_setup() {
     logPrintf("[MP3] Initializing I2S (ESP32-audioI2S, MAX98357A)...\n");
 
     // Mutex is created before any task that could call into this module.
-    audioMtx = xSemaphoreCreateMutex();
+    static StaticSemaphore_t storage;
+    audioMtx = xSemaphoreCreateMutexStatic(&storage);
+    if (!audioMtx) return;  // mp3_startAudioTask reports the startup failure
 
     audio.setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
     // MAX98357A играет один канал или (L+R)/2 — смотря по напряжению на SD
@@ -150,8 +152,9 @@ bool mp3_manualPlay(int track, int vol, int loop) {
     if (!mp3_manualTrackValid(track)) return false;
     // Единственный путь ручного воспроизведения: реле включается заранее и
     // звук ждёт прогрева (или стартует сразу, если реле отключено/уже греется).
-    relay_play((uint8_t)track, mp3_manualVolume(vol), mp3_manualLoops(loop));
-    return true;
+    uint32_t tag = 0;
+    return relay_play((uint8_t)track, mp3_manualVolume(vol), mp3_manualLoops(loop), &tag, false) ||
+           (tag && relay_pendingTag() == tag);
 }
 
 void mp3_stop() {
@@ -267,11 +270,13 @@ static void audioFeederTask(void*) {
 // (1); Wi-Fi tasks stay on Core 0.
 #define AUDIO_TASK_PRIORITY 10
 
-void mp3_startAudioTask() {
-    if (audioTaskHandle) return;
+bool mp3_startAudioTask() {
+    if (audioTaskHandle) return true;
+    if (!audioMtx) return false;
     // Stack 8192: MP3 decoding happens INSIDE audio.loop() in this library
     // and 4096 was borderline (typical working sizes are 5–8 KB).
-    xTaskCreatePinnedToCore(audioFeederTask, "audio_feed", 8192, nullptr,
-                            AUDIO_TASK_PRIORITY, &audioTaskHandle, 1);
+    if (xTaskCreatePinnedToCore(audioFeederTask, "audio_feed", 8192, nullptr,
+                            AUDIO_TASK_PRIORITY, &audioTaskHandle, 1) != pdPASS) return false;
     logPrintf("[MP3] Audio feeder task started on Core 1 (priority %d)\n", AUDIO_TASK_PRIORITY);
+    return true;
 }

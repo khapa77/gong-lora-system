@@ -270,7 +270,7 @@ void relay_setup() {
               (unsigned)preMs, (unsigned)holdMs);
 }
 
-bool relay_play(uint8_t track, uint8_t vol, uint8_t loop, uint32_t* outTag) {
+bool relay_play(uint8_t track, uint8_t vol, uint8_t loop, uint32_t* outTag, bool scheduled) {
     const uint32_t tag = ++tagCounter;
     if (outTag) *outTag = tag;
 
@@ -298,7 +298,8 @@ bool relay_play(uint8_t track, uint8_t vol, uint8_t loop, uint32_t* outTag) {
     lastActiveMs = millis();
     // Устройство не успело прогреться к назначенному времени (включение перед
     // событием): гонг задержится до полного warm-up, это активная ошибка.
-    if (prewarm || lateStart) {
+    lateStart = false;
+    if (scheduled && prewarm) {
         lateStart = true;
         logPrintf("[RELAY] WARNING: scheduled gong delayed until the amp is warm (%ums)\n",
                   (unsigned)(preMs - onFor));

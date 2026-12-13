@@ -53,6 +53,8 @@ def main() -> int:
     if args.sanitize:
         sanitizers = "address,undefined" if args.sanitize == "address" else "undefined"
         command[1:1] = [f"-fsanitize={sanitizers}", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-g"]
+    if args.sanitize == "address" and sys.platform == "linux" and sys.maxsize > 2**32:
+        command[1:1] = ["-DHOST_WRAP_NOTHROW", "-Wl,--wrap=_ZnwmRKSt9nothrow_t"]
     env = dict(os.environ)
     if args.malloc_fence:
         library = output_dir / "allocation_interpose.dylib"

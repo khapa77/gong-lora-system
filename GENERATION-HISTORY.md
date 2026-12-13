@@ -1,0 +1,3 @@
+# История ensureGenerationDir
+
+`git log -L :ensureGenerationDir:server/src/course_store.cpp --oneline` на 73e3271 ведёт к d1ab533. С первого появления оба mkdir игнорировались и возвращалось true. `git log --all -G "bool ensureGenerationDir|return LittleFS.mkdir" -- server/src/course_store.cpp` также показывает только d1ab533. В 4eba3e1, 6d48e95 и b416318 менялись вызовы, а не это условие. См. также AUDIT-REPORT.md §2.7 (ELF). В проверенной истории нет свидетельств, что этот путь выдавал сообщение. Возможны другой образ или локальная правка с прямой проверкой mkdir: существующий каталог также может дать false. ENOSPC возможен, но по тексту не доказан. Нужны SHA образа, Serial и ответ API.

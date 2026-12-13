@@ -178,6 +178,15 @@ tr:hover td { background: rgba(79,158,248,.04); }
 .rssi-good { color: var(--green); }
 .rssi-ok   { color: var(--yellow); }
 .rssi-bad  { color: var(--red); }
+#diagnostics{min-width:0}
+#diagnostics summary{cursor:pointer}
+#diagnostics summary::after{content:'▸'}
+#diagnostics[open] summary::after{content:'▾'}
+#diagnostics:not([open]) summary{border:0;margin:0;padding:0}
+#diagData h4{color:var(--accent);margin:16px 0 6px}
+#diagData div{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:6px 0;font-size:.87rem;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+#diagData span:last-child{text-align:right;min-width:0}
+#diagData progress{width:55%;height:8px;margin-left:6px;accent-color:var(--green)}
 </style>
 </head>
 <body>
@@ -479,6 +488,11 @@ tr:hover td { background: rgba(79,158,248,.04); }
     </div>
   </div>
 
+  <details class="card" id="diagnostics">
+    <summary class="card-title">Диагностика</summary>
+    <button class="btn btn-primary btn-sm" id="diagRefresh" type="button">Обновить</button>
+    <div id="diagData">Нет данных</div>
+  </details>
 </div>
 <div class="overlay" id="overlay" onclick="if(event.target===this)closeModal()">
   <div class="modal">
@@ -525,6 +539,57 @@ tr:hover td { background: rgba(79,158,248,.04); }
 <div id="toast"></div>
 
 <script>
+var diagTimer=null;
+(() => {
+  const card=document.getElementById('diagnostics'), box=document.getElementById('diagData');
+  const absent='Нет данных';
+  const bytes=n=>Number.isFinite(n)&&n>=0 ? (n>=1048576 ? (n/1048576).toFixed(2)+' MiB' : (n/1024).toFixed(1)+' KiB') : null;
+  let request;
+  function render(d) {
+    box.replaceChildren();
+    const add=(tag,text,parent=box)=>{const e=document.createElement(tag);e.textContent=text??absent;parent.append(e);return e};
+    const group=s=>add('h4',s);
+    function row(label,value) {
+      const line=add('div','');add('span',label,line);return add('span',value,line);
+    }
+    function meter(total,used) {
+      if(!total||!Number.isFinite(used)||used<0||used>total){row('Заполнение');return}
+      const p=used*100/total, el=row('Заполнение',p.toFixed(1)+' %');
+      const bar=add('progress','',el);bar.max=100;bar.value=p;
+    }
+    group('Система');row('Версия прошивки',d.fw);row('Коммит сборки',d.git?.replace('-dirty',' + изменения'));
+    row('Без перезагрузки',Number.isFinite(d.up)?`${Math.floor(d.up/86400)} д ${Math.floor(d.up/3600)%24} ч ${Math.floor(d.up/60)%60} мин`:null);
+    row('Последний запуск',({'power-on':'Подача питания','software restart':'Программный перезапуск','external reset':'Внешний сброс','deep sleep':'Выход из сна','brownout (power dip)':'Просадка питания','crash (panic)':'Сбой программы','interrupt watchdog':'Сторожевой таймер прерываний','task watchdog (hang)':'Зависание задачи','watchdog':'Сторожевой таймер'})[d.reset]);
+    row('Дата и время',d.now);
+    group('Оперативная память');row('Всего',bytes(d.heap));row('Свободно',bytes(d.free));row('Минимум свободной',bytes(d.min));row('Крупнейший блок',bytes(d.block));meter(d.heap,d.heap-d.free);
+    group('Flash-память');row('Физический объём',bytes(d.flash));row('Раздел приложения',bytes(d.app));row('Прошивка',bytes(d.image));row('Свободно в разделе',bytes(d.app-d.image));meter(d.app,d.image);
+    group('Хранилище LittleFS');row('Состояние',d.mounted==null?null:d.mounted?'Смонтировано':'Ошибка монтирования');row('Возраст снимка',d.age==null?null:d.age+' с');row('Всего',bytes(d.fs));row('Занято',bytes(d.used));row('Свободно',bytes(d.fs-d.used));meter(d.fs,d.used);
+    row('Каталоги поколений',d.generations);row('Активное поколение',d.active);row('Резервное поколение',d.backup);
+    group('Расписание');row('Курс',d.course);row('Индекс дня',d.day);row('Дней в цикле',d.days);row('Планировщик',d.running==null?null:d.suspended?'Приостановлен':d.running?'Работает':'Остановлен');
+    if(d.pending)row('Правки','Ожидают записи');row('Последний гонг по расписанию',d.last);row('Следующий гонг',d.next);
+    group('Оборудование');row('Часы RTC',['Не обнаружены','Время недостоверно','Время достоверно'][d.rtc]);row('Аудио',['Ошибка запуска','Ожидание','Прогрев или воспроизведение'][d.audio]);row('Wi-Fi',['Выключен','Клиент','Точка доступа','Точка доступа + клиент'][d.wifi]);
+    if(d.wifi&1)row('Клиент Wi-Fi',d.connected?'Подключён':'Не подключён');
+  }
+  async function refresh(storage=false) {
+    if(request||!card.open||document.hidden)return;
+    const r=request=new AbortController();
+    try {
+      const result=await fetch('/api/diagnostics'+(storage?'?storage=1':''),{signal:r.signal,cache:'no-store'});
+      if(!result.ok)throw Error();
+      const data=await result.json();if(request===r)render(data);
+    } catch {if(request===r)box.textContent=absent}
+    finally {if(request===r)request=null}
+  }
+  function sync() {
+    clearInterval(diagTimer);diagTimer=null;
+    if(request){request.abort();request=null}
+    if(card.open&&!document.hidden){refresh(true);diagTimer=setInterval(refresh,15000)}
+  }
+  card.addEventListener('toggle',sync);
+  document.addEventListener('visibilitychange',sync);
+  document.getElementById('diagRefresh').onclick=()=>refresh(true);
+})();
+
 // ─────────────────────────────────────────────
 // State
 // ─────────────────────────────────────────────
@@ -1311,7 +1376,8 @@ async function crApply() {
       imp = await r.json();
     } catch { toast('Нет связи с устройством', 'err'); return; }
     if (!imp || !imp.ok) { toast((imp && imp.err) || 'Импорт отклонён', 'err'); return; }
-    const ap = await postJSON('/api/course/apply', {});
+    if (!imp.revision) { toast('Не удалось подтвердить черновик', 'err'); return; }
+    const ap = await postJSON('/api/course/apply?revision='+imp.revision, {});
     if (!ap || !ap.ok) { toast((ap && ap.err) || 'Apply не выполнен', 'err'); return; }
     crCancel();
     toast('Курс опубликован. Выберите день и нажмите «Activate this day».', 'ok');
