@@ -79,7 +79,7 @@
   <h2>PCM5102A → TPA3118D2 · без SSR</h2>
   <div class="diagram scroll">
     <svg viewBox="0 0 760 414" style="min-width:620px" role="img" aria-labelledby="wiring">
-      <title id="wiring">Два постоянно включённых источника. ESP32 передаёт I2S в ЦАП и управляет MUTE усилителя через проверенный интерфейс.</title>
+      <title id="wiring">Два постоянно включённых источника. ESP32 передаёт I2S в ЦАП. Вариант управления MUTE через оптопару PC817C.</title>
       <defs>
         <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path fill="var(--fg)" d="M0 0L10 5 0 10Z"/>
@@ -91,7 +91,8 @@
         <path class="w5v" d="M650 72V141"/>
         <path class="wi2s" d="M200 181H290"/>
         <path class="wi2s" d="M470 181H560"/>
-        <path class="wctl" stroke-dasharray="6 5" d="M180 225V271H596V225"/>
+        <path class="wctl" stroke-dasharray="6 5" d="M180 225V266H310"/>
+        <path class="wctl" stroke-dasharray="6 5" d="M450 266H596V225"/>
         <path class="wi2c" d="M80 225V329"/>
         <path class="wctl" d="M142 225V305H380V329"/>
         <path class="wi2s" d="M680 225V329"/>
@@ -109,7 +110,11 @@
         <text class="mod-p" x="245" y="170">I2S</text>
         <text class="mod-p" x="515" y="170">LINE</text>
         <text class="note" x="515" y="202">L + GND</text>
-        <text class="mod-p" x="388" y="259">GPIO27 → согласование* → MUTE</text>
+        <text class="mod-p" x="245" y="256">GPIO27</text>
+        <rect class="tag" x="310" y="244" width="140" height="44" rx="9"/>
+        <text class="mod-h" x="380" y="262">PC817C*</text>
+        <text class="note" x="380" y="279">DIP-4 · оптопара</text>
+        <text class="mod-p" x="523" y="256">MUTE</text>
         <text class="note" x="48" y="270">I2C</text>
         <text class="note" x="48" y="287">3V3</text>
         <text class="mod-p" x="280" y="297">GPIO13</text>
@@ -145,7 +150,7 @@
     <li><b>HLK-PM01</b> (проверьте точную маркировку): 5 В на вход 5V DevKit и отдельно на VIN модуля ЦАП, только если он рассчитан на 5 В и имеет стабилизатор. Не подавайте 5 В на сам PCM5102A или GPIO. Не совмещайте внешнее питание DevKit и USB без развязки.</li>
     <li>Проверьте запас по току при передаче Wi-Fi. При просадках проверьте проводку и рассмотрите стабилизированный источник 5 В / 1 А или больше.</li>
     <li><b>HLK-20M12</b>: +12 В и минус прямо на питание усилителя. Не подавайте 12 В на ESP32 или ЦАП. Не объединяйте плюсы источников.</li>
-    <li>У ESP32, часов и ЦАП общая земля. Для несимметричного входа соедините землю ЦАП с сигнальной землёй усилителя. Нужен общий опорный потенциал для неизолированного MUTE. Не пускайте силовой ток усилителя через DevKit или аудиокабель.</li>
+    <li>У ESP32, часов и ЦАП общая земля. Для несимметричного входа соедините землю ЦАП с сигнальной землёй усилителя. PC817C разделяет цепи управления, но аудиокабель соединяет земли: полной гальванической развязки нет. Не пускайте силовой ток усилителя через DevKit или аудиокабель.</li>
   </ul>
   <h2>Сигналы и выводы</h2>
   <div class="scroll"><table>
@@ -156,15 +161,47 @@
     <tr><td>GND</td><td>PCM5102A SCK</td><td>Без MCLK, PLL от BCK</td></tr>
     <tr><td>GPIO21 / GPIO22</td><td>DS3231 SDA / SCL</td><td>VCC → 3V3, GND → GND</td></tr>
     <tr><td>GPIO13</td><td>1 кОм → анод LED</td><td>Катод → GND</td></tr>
-    <tr><td>GPIO27</td><td>Интерфейс MUTE*</td><td>LOW — звук, HIGH — тишина</td></tr>
+    <tr><td>GPIO27</td><td><a href="#mute">PC817C, вывод 2</a></td><td>LOW — звук, HIGH — тишина*</td></tr>
     <tr><td>GPIO32</td><td>Резерв под кнопку</td><td>По умолчанию BUTTON_PIN = −1</td></tr>
   </table></div>
   <p><b>PCM5102A:</b> FLT = L, DEMP = L, FMT = L (I2S), XSMT = H (звук разрешён). Проверьте уже установленные перемычки по маркировке, а не по цвету платы. Не замыкайте H и L. Не путайте SCK с BCK.</p>
   <p><b>Линейный вход:</b> L OUT → IN, Audio GND → входной GND. R OUT оставьте свободным: прошивка сводит запись в моно. Не замыкайте L и R. Для дифференциального IN+/IN− используйте схему изготовителя модуля.</p>
   <div class="warn"><b>Мостовой выход:</b> FD115-4 (4 Ом, 15 Вт) подключайте только к OUT+ и OUT− усилителя. Ни один провод динамика не соединяйте с землёй. Не подключайте динамик к ЦАП.</div>
-  <h2 id="mute">GPIO27 и MUTE: до подключения</h2>
+  <h2 id="mute">GPIO27 → PC817C → MUTE</h2>
   <p>Нужен монофонический модуль TPA3118D2 для 12 В и 4 Ом с доступным входом MUTE. У микросхемы HIGH (от 2 В) заглушает выход, LOW (до 0,8 В) разрешает звук. У платы возможны инвертор, жёсткая перемычка или подтяжка к напряжению выше 3,3 В.</p>
-  <p>До проверки схемы, уровней и поведения при сбросе оставьте GPIO27 неподключённым. При необходимости используйте согласование уровней с сохранением полярности и обеспечьте аппаратный HIGH на MUTE, пока ESP32 загружается. <b>SDZ — другой вход:</b> LOW выключает усилитель, для работы нужен HIGH. Не заменяйте MUTE на SDZ напрямую.</p>
+  <div class="warn"><b>Условие:</b> схема ниже подходит только для неинвертированного MUTE, который допускает замыкание на GND усилителя и имеет подтяжку к HIGH. Пока не проверили плату, не подключайте выход оптопары. Не подавайте 12 В на MUTE наугад.</div>
+  <div class="diagram scroll">
+    <svg viewBox="0 0 720 212" style="min-width:570px" role="img" aria-labelledby="opto">
+      <title id="opto">PC817C сверху: 3,3 В через 390 Ом на анод 1, GPIO27 на катод 2, эмиттер 3 на землю усилителя, коллектор 4 на MUTE с подтяжкой.</title>
+      <g text-anchor="middle">
+        <text class="mod-h" x="104" y="27">ESP32</text>
+        <text class="mod-h" x="360" y="27">PC817C · вид сверху</text>
+        <text class="mod-h" x="618" y="27">TPA3118D2</text>
+        <rect class="mod" x="248" y="55" width="224" height="136" rx="12"/>
+        <circle cx="264" cy="68" r="5" fill="var(--c-ctl)"/>
+        <path class="w wgnd" stroke-dasharray="3 5" d="M360 68V178"/>
+        <path class="w w3v3" d="M83 92H116M204 92H248"/>
+        <rect class="mod" x="116" y="79" width="88" height="26"/>
+        <text class="mod-p" x="160" y="97">390 Ом</text>
+        <text class="mod-p" x="48" y="97">3V3</text>
+        <path class="w wctl" d="M83 156H248M472 92H616"/>
+        <path class="w wgnd" d="M472 156H616"/>
+        <text class="mod-p" x="48" y="161">GPIO27</text>
+        <text class="mod-p" x="300" y="97">1 · анод</text>
+        <text class="mod-p" x="300" y="161">2 · катод</text>
+        <text class="mod-p" x="416" y="97">коллектор · 4</text>
+        <text class="mod-p" x="416" y="161">эмиттер · 3</text>
+        <text class="mod-p" x="662" y="97">MUTE</text>
+        <text class="mod-p" x="662" y="161">GND AMP</text>
+        <path class="w wctl" stroke-dasharray="4 4" d="M540 92V66"/>
+        <circle cx="540" cy="92" r="4" fill="var(--c-ctl)"/>
+        <text class="note" x="560" y="57">подтяжка к HIGH*</text>
+      </g>
+    </svg>
+  </div>
+  <p><b>Четыре соединения:</b> со стороны контроллера — 3V3 через 390 Ом на вывод 1 (у точки) и GPIO27 на вывод 2. Если оптопара рядом с ESP32, к усилителю идут два провода управления: 3 → GND усилителя, 4 → MUTE. Питание и аудиокабель считаются отдельно.</p>
+  <p>* При LOW на GPIO27 светодиод оптопары включён, фототранзистор тянет MUTE к земле. При HIGH он закрыт: высокий уровень задаёт подтяжка, а не PC817C. Если штатной подтяжки нет, её напряжение и сопротивление подбирают по схеме модуля. Проверьте уровни при обоих состояниях и тишину при сбросе ESP32 и раздельном запуске БП.</p>
+  <p><b>SDZ — другой вход:</b> LOW выключает усилитель, для работы нужен HIGH. Не заменяйте MUTE на SDZ напрямую.</p>
   <p><a href="/guide#sound">Настройка и проверка</a> · Документация TI (нужен интернет): <a href="https://www.ti.com/lit/ds/symlink/pcm5102a.pdf">PCM5102A</a> · <a href="https://www.ti.com/lit/ds/symlink/tpa3118d2.pdf">TPA3118D2</a></p>
   <details id="max"><summary><b>Показать схему MAX98357A вместо ЦАП и внешнего усилителя</b></summary>
   <p>Отдельная схема для ESP32-DevKitC-V4 (38 контактов). Вид сверху, антенна вверху, USB внизу. Здесь GPIO27 не управляет звуком.</p>
@@ -328,7 +365,7 @@
     <tr><td>8</td><td>GPIO33</td><td><b>PCM5102A DIN</b></td><td>GPIO19</td><td>—</td></tr>
     <tr><td>9</td><td>GPIO25</td><td><b>PCM5102A LCK</b></td><td>GPIO18</td><td>—</td></tr>
     <tr><td>10</td><td>GPIO26</td><td><b>PCM5102A BCK</b></td><td>GPIO5</td><td>—</td></tr>
-    <tr><td>11</td><td>GPIO27</td><td>MUTE*</td><td>GPIO17</td><td>—</td></tr>
+    <tr><td>11</td><td>GPIO27</td><td>PC817C, вывод 2</td><td>GPIO17</td><td>—</td></tr>
     <tr><td>12</td><td>GPIO14</td><td>—</td><td>GPIO16</td><td>—</td></tr>
     <tr><td>13</td><td>GPIO12 ⚠</td><td>не трогать (strapping)</td><td>GPIO4</td><td>—</td></tr>
     <tr><td>14</td><td>GND</td><td><b>ЦАП GND, SCK</b></td><td>GPIO0 ⚠</td><td>не трогать (Boot)</td></tr>
