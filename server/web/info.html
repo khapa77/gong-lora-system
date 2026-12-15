@@ -38,6 +38,9 @@
   .legend span::before { content: ""; display: inline-block; width: 18px; height: 3px; border-radius: 2px;
                          vertical-align: middle; margin-right: 6px; background: var(--c); }
   .scroll { overflow-x: auto; }
+  a { color: var(--c-i2s); }
+  summary { cursor: pointer; padding: 12px 0; }
+  details:target { outline: 2px solid var(--c-i2s); outline-offset: 3px; }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
   th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; }
@@ -72,8 +75,99 @@
   <p style="margin:0 0 12px"><a href="/" style="color:inherit">← К управлению гонгом</a>
     &nbsp;·&nbsp; <a href="/guide" style="color:inherit">Инструкция</a></p>
   <h1>Gong standalone — распиновка</h1>
-  <p class="sub">Сборка на макете: ESP32-DevKitC-V4 (38 pin) + усилитель MAX98357A + часы DS3231 For Pi, ветка <code>standalone-max</code>, FW 6.2-max.
-    ESP32 нарисован сверху: антенна вверху, USB внизу. Пин 1 — у антенны, пин 19 — у USB.</p>
+  <p class="sub">ESP32 DevKit · standalone-max-button · FW 6.2-max. Основной вариант — внешний ЦАП и моноусилитель. <a href="#max">Вариант с MAX98357A</a>.</p>
+  <h2>PCM5102A → TPA3118D2 · без SSR</h2>
+  <div class="diagram scroll">
+    <svg viewBox="0 0 760 414" style="min-width:620px" role="img" aria-labelledby="wiring">
+      <title id="wiring">Два постоянно включённых источника. ESP32 передаёт I2S в ЦАП и управляет MUTE усилителя через проверенный интерфейс.</title>
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path fill="var(--fg)" d="M0 0L10 5 0 10Z"/>
+        </marker>
+      </defs>
+      <g class="w" marker-end="url(#arrow)">
+        <path class="w5v" d="M110 72V141"/>
+        <path class="w5v" d="M380 72V141"/>
+        <path class="w5v" d="M650 72V141"/>
+        <path class="wi2s" d="M200 181H290"/>
+        <path class="wi2s" d="M470 181H560"/>
+        <path class="wctl" stroke-dasharray="6 5" d="M180 225V271H596V225"/>
+        <path class="wi2c" d="M80 225V329"/>
+        <path class="wctl" d="M142 225V305H380V329"/>
+        <path class="wi2s" d="M680 225V329"/>
+      </g>
+      <g text-anchor="middle">
+        <rect class="mod" x="20" y="12" width="450" height="60" rx="9"/>
+        <rect class="mod" x="560" y="12" width="180" height="60" rx="9"/>
+        <text class="mod-h" x="245" y="37">HLK-PM01 · 5 В / 0,6 А</text>
+        <text class="note" x="245" y="56">контроллер и ЦАП</text>
+        <text class="mod-h" x="650" y="37">HLK-20M12</text>
+        <text class="note" x="650" y="56">12 В / 1,6 А</text>
+        <text class="mod-p" x="150" y="111">5V</text>
+        <text class="mod-p" x="425" y="111">VIN*</text>
+        <text class="mod-p" x="692" y="111">12V</text>
+        <text class="mod-p" x="245" y="170">I2S</text>
+        <text class="mod-p" x="515" y="170">LINE</text>
+        <text class="note" x="515" y="202">L + GND</text>
+        <text class="mod-p" x="388" y="259">GPIO27 → согласование* → MUTE</text>
+        <text class="note" x="48" y="270">I2C</text>
+        <text class="note" x="48" y="287">3V3</text>
+        <text class="mod-p" x="280" y="297">GPIO13</text>
+        <text class="mod-p" x="630" y="291">OUT±</text>
+        <rect class="mod" x="20" y="141" width="180" height="84" rx="9"/>
+        <text class="mod-h" x="110" y="167">ESP32 DevKit</text>
+        <text class="mod-p" x="110" y="190">26 / 25 / 33</text>
+        <text class="note" x="110" y="210">I2S · моно</text>
+        <rect class="mod" x="290" y="141" width="180" height="84" rx="9"/>
+        <text class="mod-h" x="380" y="167">PCM5102A</text>
+        <text class="mod-p" x="380" y="190">BCK / LCK / DIN</text>
+        <text class="note" x="380" y="210">SCK → GND</text>
+        <rect class="mod" x="560" y="141" width="180" height="84" rx="9"/>
+        <text class="mod-h" x="650" y="167">TPA3118D2</text>
+        <text class="mod-p" x="650" y="190">моно · класс D</text>
+        <text class="note" x="650" y="210">MUTE: H = тишина</text>
+        <rect class="mod" x="20" y="329" width="180" height="70" rx="9"/>
+        <text class="mod-h" x="110" y="355">DS3231</text>
+        <text class="mod-p" x="110" y="378">21 SDA · 22 SCL</text>
+        <rect class="mod" x="290" y="329" width="180" height="70" rx="9"/>
+        <text class="mod-h" x="380" y="355">LED</text>
+        <text class="mod-p" x="380" y="378">1 кОм → LED → GND</text>
+        <rect class="mod" x="560" y="329" width="180" height="70" rx="9"/>
+        <text class="mod-h" x="650" y="355">FD115-4</text>
+        <text class="mod-p" x="650" y="378">4 Ом · 15 Вт</text>
+      </g>
+    </svg>
+  </div>
+  <p>* Показаны низковольтные цепи. Обратные провода питания не показаны. Пунктир — условная связь, <b>не разрешение соединить платы напрямую</b>. Сверьте маркировку и схему каждой платы до включения.</p>
+  <div class="warn"><b>Оба БП постоянно под напряжением.</b> MUTE отключает звук, но не питание. Не собирайте сетевую часть на макетной плате. Монтаж 230 В, защиту, изоляцию и закрытый корпус поручите квалифицированному специалисту. Перед изменением соединений отключайте оба БП и USB.</div>
+  <h2>Раздельное питание</h2>
+  <ul>
+    <li><b>HLK-PM01</b> (проверьте точную маркировку): 5 В на вход 5V DevKit и отдельно на VIN модуля ЦАП, только если он рассчитан на 5 В и имеет стабилизатор. Не подавайте 5 В на сам PCM5102A или GPIO. Не совмещайте внешнее питание DevKit и USB без развязки.</li>
+    <li>Проверьте запас по току при передаче Wi-Fi. При просадках проверьте проводку и рассмотрите стабилизированный источник 5 В / 1 А или больше.</li>
+    <li><b>HLK-20M12</b>: +12 В и минус прямо на питание усилителя. Не подавайте 12 В на ESP32 или ЦАП. Не объединяйте плюсы источников.</li>
+    <li>У ESP32, часов и ЦАП общая земля. Для несимметричного входа соедините землю ЦАП с сигнальной землёй усилителя. Нужен общий опорный потенциал для неизолированного MUTE. Не пускайте силовой ток усилителя через DevKit или аудиокабель.</li>
+  </ul>
+  <h2>Сигналы и выводы</h2>
+  <div class="scroll"><table>
+    <tr><th>ESP32</th><th>Модуль</th><th>Назначение</th></tr>
+    <tr><td>GPIO26</td><td>PCM5102A BCK</td><td>Битовая частота</td></tr>
+    <tr><td>GPIO25</td><td>PCM5102A LCK / LRCK</td><td>Выбор канала</td></tr>
+    <tr><td>GPIO33</td><td>PCM5102A DIN</td><td>Данные от ESP32</td></tr>
+    <tr><td>GND</td><td>PCM5102A SCK</td><td>Без MCLK, PLL от BCK</td></tr>
+    <tr><td>GPIO21 / GPIO22</td><td>DS3231 SDA / SCL</td><td>VCC → 3V3, GND → GND</td></tr>
+    <tr><td>GPIO13</td><td>1 кОм → анод LED</td><td>Катод → GND</td></tr>
+    <tr><td>GPIO27</td><td>Интерфейс MUTE*</td><td>LOW — звук, HIGH — тишина</td></tr>
+    <tr><td>GPIO32</td><td>Резерв под кнопку</td><td>По умолчанию BUTTON_PIN = −1</td></tr>
+  </table></div>
+  <p><b>PCM5102A:</b> FLT = L, DEMP = L, FMT = L (I2S), XSMT = H (звук разрешён). Проверьте уже установленные перемычки по маркировке, а не по цвету платы. Не замыкайте H и L. Не путайте SCK с BCK.</p>
+  <p><b>Линейный вход:</b> L OUT → IN, Audio GND → входной GND. R OUT оставьте свободным: прошивка сводит запись в моно. Не замыкайте L и R. Для дифференциального IN+/IN− используйте схему изготовителя модуля.</p>
+  <div class="warn"><b>Мостовой выход:</b> FD115-4 (4 Ом, 15 Вт) подключайте только к OUT+ и OUT− усилителя. Ни один провод динамика не соединяйте с землёй. Не подключайте динамик к ЦАП.</div>
+  <h2 id="mute">GPIO27 и MUTE: до подключения</h2>
+  <p>Нужен монофонический модуль TPA3118D2 для 12 В и 4 Ом с доступным входом MUTE. У микросхемы HIGH (от 2 В) заглушает выход, LOW (до 0,8 В) разрешает звук. У платы возможны инвертор, жёсткая перемычка или подтяжка к напряжению выше 3,3 В.</p>
+  <p>До проверки схемы, уровней и поведения при сбросе оставьте GPIO27 неподключённым. При необходимости используйте согласование уровней с сохранением полярности и обеспечьте аппаратный HIGH на MUTE, пока ESP32 загружается. <b>SDZ — другой вход:</b> LOW выключает усилитель, для работы нужен HIGH. Не заменяйте MUTE на SDZ напрямую.</p>
+  <p><a href="/guide#sound">Настройка и проверка</a> · Документация TI (нужен интернет): <a href="https://www.ti.com/lit/ds/symlink/pcm5102a.pdf">PCM5102A</a> · <a href="https://www.ti.com/lit/ds/symlink/tpa3118d2.pdf">TPA3118D2</a></p>
+  <details id="max"><summary><b>Показать схему MAX98357A вместо ЦАП и внешнего усилителя</b></summary>
+  <p>Отдельная схема для ESP32-DevKitC-V4 (38 контактов). Вид сверху, антенна вверху, USB внизу. Здесь GPIO27 не управляет звуком.</p>
 
   <div class="diagram">
   <svg viewBox="0 0 980 770" role="img" aria-label="Схема соединений ESP32 с MAX98357A и DS3231">
@@ -200,12 +294,13 @@
     <tr><td>Усиление</td><td>—</td><td>—</td><td><b>GAIN</b> не подключать (9 дБ)</td></tr>
     <tr><td>Канал / вкл.</td><td>—</td><td>—</td><td><b>SD</b> не подключать (резистор на модуле)</td></tr>
   </table></div>
-  <p>Динамик 4–8 Ом, до 3 Вт — на клеммник модуля <b>+ / −</b>. Выход мостовой: ни один провод динамика
+  <p>Динамик 4–8 Ом подходящей мощности — на клеммник модуля <b>+ / −</b>. Выход мостовой: ни один провод динамика
     не соединять с GND и не подавать на вход другого усилителя.
     Прошивка отдаёт моно (<code>forceMono</code>), поэтому звук полный при любом канале, который выбирает SD.
     Громче/тише аппаратно — GAIN: на GND 12 дБ, на Vin 6 дБ, через 100 кОм на GND 15 дБ.
     Питание 5 В лучше брать прямо от блока, а не через USB DevKit: на громком ударе модуль берёт до ~0.6 А.</p>
 
+  </details>
   <h2><span class="dot" style="background:var(--c-i2c)"></span>ESP32 → DS3231 For Pi</h2>
   <div class="scroll"><table>
     <tr><th>Сигнал</th><th>ESP32 GPIO</th><th>ESP32 пин</th><th>DS3231 For Pi</th></tr>
@@ -218,9 +313,9 @@
   <p>Мини-модуль под Raspberry Pi, гнездо из 5 контактов в порядке пинов Pi 1-3-5-7-9: 3.3V, SDA, SCL, NC, GND —
     подключать по надписям на модуле. На Raspberry Pi подтяжки I2C стоят на самой Pi, поэтому на модуле их
     обычно нет: проверьте мультиметром SDA→+ и SCL→+, при обрыве поставьте 4.7 кОм от SDA и SCL к 3.3 В.
-    Подробно — <code>docs/pinout.md</code>.</p>
+    На DS3231 с цепью зарядки не устанавливайте неперезаряжаемую CR2032, пока зарядка не отключена.</p>
 
-  <h2>ESP32-DevKitC-V4 — полный пиноут</h2>
+  <h2>ESP32-DevKitC-V4 — полный пиноут (PCM5102A)</h2>
   <div class="scroll"><table>
     <tr><th>№</th><th>Левый ряд</th><th>Подключено</th><th>Правый ряд</th><th>Подключено</th></tr>
     <tr><td>1</td><td>3V3</td><td><b>DS3231 3.3V</b></td><td>GND</td><td><b>DS3231 GND</b></td></tr>
@@ -229,22 +324,21 @@
     <tr><td>4</td><td>GPIO39/VN</td><td>—</td><td>GPIO1/TX0</td><td>—</td></tr>
     <tr><td>5</td><td>GPIO34</td><td>—</td><td>GPIO3/RX0</td><td>—</td></tr>
     <tr><td>6</td><td>GPIO35</td><td>—</td><td>GPIO21</td><td><b>DS3231 SDA</b></td></tr>
-    <tr><td>7</td><td>GPIO32</td><td>—</td><td>GND</td><td>—</td></tr>
-    <tr><td>8</td><td>GPIO33</td><td><b>MAX98357A DIN</b></td><td>GPIO19</td><td>—</td></tr>
-    <tr><td>9</td><td>GPIO25</td><td><b>MAX98357A LRC</b></td><td>GPIO18</td><td>—</td></tr>
-    <tr><td>10</td><td>GPIO26</td><td><b>MAX98357A BCLK</b></td><td>GPIO5</td><td>—</td></tr>
-    <tr><td>11</td><td>GPIO27</td><td>—</td><td>GPIO17</td><td>—</td></tr>
+    <tr><td>7</td><td>GPIO32</td><td>Резерв</td><td>GND</td><td>—</td></tr>
+    <tr><td>8</td><td>GPIO33</td><td><b>PCM5102A DIN</b></td><td>GPIO19</td><td>—</td></tr>
+    <tr><td>9</td><td>GPIO25</td><td><b>PCM5102A LCK</b></td><td>GPIO18</td><td>—</td></tr>
+    <tr><td>10</td><td>GPIO26</td><td><b>PCM5102A BCK</b></td><td>GPIO5</td><td>—</td></tr>
+    <tr><td>11</td><td>GPIO27</td><td>MUTE*</td><td>GPIO17</td><td>—</td></tr>
     <tr><td>12</td><td>GPIO14</td><td>—</td><td>GPIO16</td><td>—</td></tr>
     <tr><td>13</td><td>GPIO12 ⚠</td><td>не трогать (strapping)</td><td>GPIO4</td><td>—</td></tr>
-    <tr><td>14</td><td>GND</td><td><b>MAX98357A GND</b></td><td>GPIO0 ⚠</td><td>не трогать (Boot)</td></tr>
-    <tr><td>15</td><td>GPIO13</td><td>—</td><td>GPIO2 ⚠</td><td>не трогать (strapping)</td></tr>
+    <tr><td>14</td><td>GND</td><td><b>ЦАП GND, SCK</b></td><td>GPIO0 ⚠</td><td>не трогать (Boot)</td></tr>
+    <tr><td>15</td><td>GPIO13</td><td>1 кОм → LED</td><td>GPIO2 ⚠</td><td>не трогать (strapping)</td></tr>
     <tr><td>16</td><td>GPIO9/SD2</td><td>не трогать (flash)</td><td>GPIO15 ⚠</td><td>не трогать (strapping)</td></tr>
     <tr><td>17</td><td>GPIO10/SD3</td><td>не трогать (flash)</td><td>GPIO8/SD1</td><td>не трогать (flash)</td></tr>
     <tr><td>18</td><td>GPIO11/CMD</td><td>не трогать (flash)</td><td>GPIO7/SD0</td><td>не трогать (flash)</td></tr>
-    <tr><td>19</td><td>5V</td><td><b>MAX98357A Vin</b></td><td>GPIO6/CLK</td><td>не трогать (flash)</td></tr>
+    <tr><td>19</td><td>5V</td><td><b>Вход 5 В</b></td><td>GPIO6/CLK</td><td>не трогать (flash)</td></tr>
   </table></div>
-  <p class="sub" style="margin-top:12px">Нумерация — по Espressif ESP32-DevKitC-V4 Getting Started Guide, как в
-    <code>footprint/schematic_netlist.md</code>. Пины — <code>server/src/config.h</code>.
+  <p class="sub" style="margin-top:12px">Нумерация — по Espressif ESP32-DevKitC-V4 Getting Started Guide, антенна сверху, USB снизу. Пины — <code>server/src/config.h</code>.
     Эта страница встроена в прошивку: <code>http://gongN.local/info</code> (N — номер устройства) или <code>http://192.168.4.1/info</code>.</p>
 </main>
 </body>
