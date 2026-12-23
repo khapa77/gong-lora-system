@@ -230,11 +230,11 @@ static_assert(LED_ERROR_PERIOD_MS >= 20, "LED_ERROR_PERIOD_MS: too fast to see")
 // Минимальный прогрев 3 с и минимальное удержание 3 с обязательны: внешний
 // усилитель не выходит на режим быстрее, а гонги короче 3 с иначе теряли бы
 // хвост. Значения < 3000 мс недопустимы и нормализуются при загрузке.
-#define RELAY_MIN_PRE_MS        3000UL
-#define RELAY_DEFAULT_PRE_MS    3000UL
+#define RELAY_MIN_PRE_MS        500UL
+#define RELAY_DEFAULT_PRE_MS    500UL
 #define RELAY_MAX_PRE_MS        20000UL
-#define RELAY_MIN_HOLD_MS       3000UL
-#define RELAY_DEFAULT_HOLD_MS   3000UL
+#define RELAY_MIN_HOLD_MS       500UL
+#define RELAY_DEFAULT_HOLD_MS   500UL
 #define RELAY_MAX_HOLD_MS       20000UL
 #define RELAY_PREWARM_GRACE_MS  5000UL
 // Ручное включение кнопкой не сохраняется и само снимается через 30 минут.

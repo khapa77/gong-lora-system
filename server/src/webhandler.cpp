@@ -1182,17 +1182,17 @@ static void handleRelayPOST() {
     long pre  = (long)relay_preMs();
     long hold = (long)relay_holdMs();
     if (hasPre) {
-        if (!doc["pre"].is<long>()) { sendErr("warm-up: integer ms 3000-20000"); return; }
+        if (!doc["pre"].is<long>()) { sendErr("warm-up: integer ms 500-20000"); return; }
         pre = doc["pre"].as<long>();
     }
     if (hasHold) {
-        if (!doc["hold"].is<long>()) { sendErr("hold: integer ms 3000-20000"); return; }
+        if (!doc["hold"].is<long>()) { sendErr("hold: integer ms 500-20000"); return; }
         hold = doc["hold"].as<long>();
     }
     if (hasPre || hasHold) {
         if (pre < (long)RELAY_MIN_PRE_MS || hold < (long)RELAY_MIN_HOLD_MS ||
         pre > (long)RELAY_MAX_PRE_MS || hold > (long)RELAY_MAX_HOLD_MS) {
-            sendErr("warm-up 3000-20000 ms, hold 3000-20000 ms");
+            sendErr("warm-up 500-20000 ms, hold 500-20000 ms");
             return;
         }
     }

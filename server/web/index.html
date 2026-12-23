@@ -436,11 +436,11 @@ tr:hover td { background: rgba(79,158,248,.04); }
       <div class="row" style="margin-top:14px;align-items:flex-end">
         <div class="col" style="max-width:170px">
           <label>Warm-up (ms)</label>
-          <input type="number" id="relayPre" min="3000" max="20000" step="1000" oninput="relayMarkDirty(this)">
+          <input type="number" id="relayPre" min="500" max="20000" step="500" oninput="relayMarkDirty(this)">
         </div>
         <div class="col" style="max-width:170px">
           <label>Hold after (ms)</label>
-          <input type="number" id="relayHold" min="3000" max="20000" step="1000" oninput="relayMarkDirty(this)">
+          <input type="number" id="relayHold" min="500" max="20000" step="500" oninput="relayMarkDirty(this)">
         </div>
         <div class="col" style="max-width:120px">
           <button class="btn btn-primary btn-sm" id="relaySaveBtn" onclick="saveRelayTiming()">Save</button>
@@ -1133,8 +1133,8 @@ async function saveRelayTiming() {
   if (!Number.isFinite(pre) || !Number.isFinite(hold)) {
     toast('Warm-up и Hold — числа в миллисекундах', 'err'); return;
   }
-  if (pre < 3000 || pre > 20000 || hold < 3000 || hold > 20000) {
-    toast('Warm-up и Hold: 3000–20000 мс', 'err'); return;
+  if (pre < 500 || pre > 20000 || hold < 500 || hold > 20000) {
+    toast('Warm-up и Hold: 500–20000 мс', 'err'); return;
   }
   const preEl = document.getElementById('relayPre'), holdEl = document.getElementById('relayHold');
   const sentPre = preEl ? preEl.value : null, sentHold = holdEl ? holdEl.value : null;
