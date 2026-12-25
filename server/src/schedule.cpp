@@ -62,6 +62,8 @@ static bool courseRunning = false;
 static bool waitingForCourse = false;
 static bool courseRecoveryCheck();
 static bool courseSuspended = false;
+// RAM only. An already RUNNING course may boot before RTC/NTP provides a date.
+static uint32_t clockWaitGeneration = 0;
 
 // True while sched_courseApply() is between the NVS publish (applyDraft) and the
 // sys_lock section. The control task must not fire, suspend or advance the old
@@ -394,6 +396,38 @@ static bool restoreWatermark(uint32_t generation, std::string& error, bool first
     return true;
 }
 
+// Called after storage recovery, also from sched_check once the clock is set.
+// A missing clock must not overwrite the persisted calendar with SUSPENDED.
+static void courseStartFromClock() {
+    course::Date today;
+    if (!courseDateFromClock(today)) {
+        if (!clockWaitGeneration) {
+            // Hide any legacy day read before the published course took over.
+            count = 0;
+            activeDay = -1;
+            activeDate = "";
+            executionRunning = courseDayValid = false;
+            clockWaitGeneration = courseGeneration;
+            logPrintf("[COURSE] waiting for clock, RUNNING binding preserved\n");
+        }
+        return;
+    }
+    const bool delayed = clockWaitGeneration != 0;
+    clockWaitGeneration = 0;
+    uint8_t day = 0;
+    if (!courseComputeToday(today, day)) {
+        courseSuspend("cannot compute current day");
+        return;
+    }
+    if (!coursePublishDay(day, true)) {
+        courseSuspend("cannot load active day");
+        return;
+    }
+    courseRunning = true;
+    courseReclaimPending();
+    if (delayed) logPrintf("[COURSE] clock ready, resumed day %u\n", (unsigned)day);
+}
+
 static bool courseTryBoot() {
     course_store::CalendarState snapshot;
     bool present;
@@ -460,18 +494,7 @@ static bool courseTryBoot() {
         courseStore.saveBootstrapGeneration(0,err);
     if (!courseStore.collect(err)) logPrintf("[COURSE] storage: %s\n", err.c_str());
     if (cal.flags & course_store::kRunning) {
-        course::Date today;
-        uint8_t day = 0;
-        if (!courseComputeToday(today, day)) {
-            courseSuspend("cannot compute current day");
-            return true;
-        }
-        if (!coursePublishDay(day, true)) {
-            courseSuspend("cannot load active day");
-            return true;
-        }
-        courseRunning = true;
-        courseReclaimPending();
+        courseStartFromClock();
     } else if (cal.flags & course_store::kSuspended) {
         // The previous activation/midnight load failed. Retry the interrupted
         // binding once at boot; a repeated failure counts as the next attempt.
@@ -559,6 +582,7 @@ static bool courseActivate(uint8_t day) {
         executionRunning = false;
         return false;
     }
+    clockWaitGeneration = 0;
     courseCal = next;
     courseSuspended = false;
     courseRunning = true;
@@ -1044,6 +1068,7 @@ static void sched_catchup() {
 
 // -------------------------------------------------------
 void sched_setup() {
+    clockWaitGeneration = 0;
     waitingForCourse = false;
     if (!firePrefs.begin("gong", false)) { activeStore.unknown(); return; }
     lastFireTs = firePrefs.getUInt("lastfire", 0);
@@ -1149,6 +1174,11 @@ static long nextDelay(bool allowRead) {
 // -------------------------------------------------------
 long sched_msToNext() { return nextDelay(true); }
 
+long sched_peekNextSec() {
+    const long ms = nextDelay(false);
+    return ms > 0 ? ms / 1000L : -1L;
+}
+
 // Caller holds sys_lock. Never open a file or change the next-day cache here.
 void sched_diagnostics(JsonObject out) {
     out["running"] = schedulerReady() && !courseTransitionPending;
@@ -1171,6 +1201,16 @@ void sched_check() {
     // A deferred gong (relay warm-up) becomes fired only when the audio really
     // started, or is dropped when the start was cancelled.
     resolveDeferredFire();
+    // Check before schedulerReady(): there is no loaded day while waiting.
+    if (clockWaitGeneration) {
+        if (!courseMode || courseRunning || courseSuspended ||
+            courseGeneration != clockWaitGeneration ||
+            courseCal.flags != (course_store::kApplied | course_store::kRunning)) {
+            clockWaitGeneration = 0;
+        } else if (!courseStore.writesBlocked()) {
+            courseStartFromClock();
+        }
+    }
     // A failed day load leaves the course SUSPENDED; nothing else rings.
     if (!schedulerReady()) return;
     // M-16: flush a save that was deferred while a gong was playing.
@@ -1991,6 +2031,7 @@ bool sched_courseInfoJSON(String& out) {
     // The operator must be able to tell legacy execution from a JSON course.
     root["run_mode"] = sched_runMode();
     root["waiting_for_course"] = waitingForCourse;
+    root["waiting_for_clock"] = clockWaitGeneration != 0;
     String body;
     serializeJson(doc, body);
     out = body;
@@ -2134,6 +2175,7 @@ bool sched_courseApply() {
             return courseFail("calendar reload failed after publication");
         courseCal = cal;
         courseMode = true;
+        clockWaitGeneration = 0;
         waitingForCourse = false;
         if (courseGeneration != expectedGeneration) courseLastFireValid = false;
         courseGeneration = expectedGeneration;

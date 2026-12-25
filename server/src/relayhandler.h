@@ -64,6 +64,8 @@ RelayMode relay_currentMode();
 bool   relay_setManual(bool on);
 bool   relay_isManual();
 
+// PC817C on the amplifier MUTE input only. Does not change logical relay state.
+void     relay_setStartMute(bool mute);
 bool     relay_isOn();
 // Звук играет или ждёт прогрева. Состояние звука берётся из кэша relay_loop
 // (не чаще RELAY_POLL_PERIOD_MS), а не из audioMtx на каждый вызов.

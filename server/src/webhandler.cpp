@@ -544,6 +544,7 @@ static String statusJSON() {
         snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d",
                  ti.tm_hour, ti.tm_min, ti.tm_sec);
         doc["time"] = tbuf;
+        doc["next_in_s"] = sched_peekNextSec();
         char dbuf[11];
         snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d",
                  ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);

@@ -10,6 +10,11 @@ static Audio    audio;
 static uint8_t  curVol     = DEFAULT_VOLUME;
 static bool     ramping    = false;
 static uint32_t rampStart  = 0;
+// Only for a PC817C wired to TPA3118 MUTE, not a mechanical relay.
+// Trial interval measured from connecttoFS return. 0 disables the guard.
+static constexpr uint32_t kStartMuteMs = 60;
+static bool startMutePending = false;
+static uint32_t startMuteAt = 0;
 static uint8_t  loopTrack  = 0;
 static uint8_t  loopRemain = 0;
 
@@ -78,8 +83,13 @@ static bool _startPlay(uint8_t track) {
         }
     }
 
+    if (kStartMuteMs) relay_setStartMute(true);
     audio.setVolume(0);
-    if (audio.connecttoFS(LittleFS, path)) {
+    const bool opened = audio.connecttoFS(LittleFS, path);
+    // Also release on open failure or Stop. mp3_loop runs even when idle.
+    startMuteAt = millis();
+    startMutePending = kStartMuteMs != 0;
+    if (opened) {
         ramping   = true;
         rampStart = millis();
         logPrintf("[MP3] Playing: %s\n", path);
@@ -170,6 +180,10 @@ void mp3_stop() {
 void mp3_loop() {
     if (!audioLock()) return;
     audio.loop();
+    if (startMutePending && (uint32_t)(millis() - startMuteAt) >= kStartMuteMs) {
+        startMutePending = false;
+        relay_setStartMute(false);
+    }
 
     // M-2: logPrintf() takes logMtx and writes to Serial — doing that while
     // holding audioMtx established an undocumented lock order

@@ -84,13 +84,26 @@ const char* stateName() {
     return "idle";
 }
 
+// GPIO27 drives the PC817C MUTE input on this build, never a power relay.
+// Audio feeder and control task share only this short GPIO critical section.
+// Do not acquire sys_lock or audioMtx while holding pinMux.
+portMUX_TYPE pinMux = portMUX_INITIALIZER_UNLOCKED;
+bool startMute = false;
+
+void writeAmpPinLocked() {
+    const bool enabled = relayOn && !startMute;
+    digitalWrite(RELAY_PIN, (enabled != (bool)RELAY_ACTIVE_LOW) ? HIGH : LOW);
+}
+
 void drive(bool on) {
     if (!kRelayPresent) return;
     if (on == relayOn) return;
+    portENTER_CRITICAL(&pinMux);
     relayOn = on;
+    writeAmpPinLocked();
+    portEXIT_CRITICAL(&pinMux);
     warm    = false;            // физическое переключение: прогрев считается заново
     if (on) onSince = millis();
-    digitalWrite(RELAY_PIN, (on != (bool)RELAY_ACTIVE_LOW) ? HIGH : LOW);
     logPrintf("[RELAY] %s @%lu\n", on ? "ON" : "OFF", (unsigned long)millis());
 }
 
@@ -218,6 +231,14 @@ bool startNow(uint8_t track, uint8_t vol, uint8_t loop, uint32_t tag) {
 }
 
 }  // namespace
+
+void relay_setStartMute(bool mute) {
+    if (!kRelayPresent || RELAY_PIN != 27 || !RELAY_ACTIVE_LOW) return;
+    portENTER_CRITICAL(&pinMux);
+    startMute = mute;
+    writeAmpPinLocked();  // OFF stays muted even if the timer expires.
+    portEXIT_CRITICAL(&pinMux);
+}
 
 void relay_setup() {
     pending          = false;
